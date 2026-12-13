@@ -16,6 +16,8 @@
 #include <cuda_runtime.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
+#include <signal.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -1451,6 +1453,209 @@ static bool p2p_probe(int d0, int d1) {
     cudaGetLastError();
     return ok;
 }
+
+// ---- the P2P check in a child process (13 Dec 2026). In a virtual machine or behind some PCIe switches, peer access can be
+// reported and then fault (a CUDA error that ends the process: CK), hang (a copy or a store that never arrives) or deliver
+// zeros (p2p_probe, #49). Users set Q4E_XCHG=host by hand for it (#56). Now a child process, forked before this process
+// touches CUDA, runs p2p_probe and a ping-pong between the cards through each card's memory (P2P) and through mapped host
+// memory, each with a time limit; the engine takes P2P only when the child says it worked, and goes through host memory
+// when P2P is much slower there (a round trip over 1.25x host memory's and 1 us more; Q4E_XCHG=p2p keeps P2P anyway).
+// Q4E_P2P_PROBE=0: no check (as before #49); Q4E_P2P_CHECK=0: the in-process probe only (as before today);
+// Q4E_P2P_FAKE=crash|hang|zeros|slow (tests): the child acts out that failure.
+struct P2PCheck {
+    int status = -1;   // -1 not run, 0 P2P works, 1 the cards report no peer access, 2 zeros, 3 stores never arrived, 4 the
+                       // child crashed, 5 it timed out, 6 it could not run, 7 a CUDA error while using peer access
+    double p2p_us = 0, host_us = 0;   // a round trip (one 4-byte store each way)
+    std::string why;
+};
+inline P2PCheck g_p2pchk;
+// one thread a card: R rounds of a store into the other's flag and a wait for its answer (first: card 0 stores first). A wait
+// longer than ~2 s ends the kernel with *fail set (no trap: the child reports it)
+__global__ void k_pingpong(volatile unsigned* mine, volatile unsigned* theirs, int rounds, int first, unsigned* fail) {
+    if (threadIdx.x || blockIdx.x) return;
+    for (int r = 1; r <= rounds; ++r) {
+        if (first) theirs[0] = (unsigned) r, __threadfence_system();
+        const long long t0 = clock64();
+        while (mine[0] != (unsigned) r)
+            if (clock64() - t0 > 2500000000LL) { *fail = (unsigned) r; return; }
+        if (!first) theirs[0] = (unsigned) r, __threadfence_system();
+    }
+}
+// the child's work; returns its exit code (0: P2P works; the round trips written to fd)
+static int p2p_child(int fd) {
+    const char* fake = std::getenv("Q4E_P2P_FAKE");
+    const std::string fk = fake ? fake : "";
+    if (fk == "crash") std::abort();
+    if (fk == "hang") for (;;) pause();
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n < 2) return 6;
+    int a = 0, b = 0;
+    if (cudaDeviceCanAccessPeer(&a, 0, 1) != cudaSuccess || cudaDeviceCanAccessPeer(&b, 1, 0) != cudaSuccess || !a || !b) return 1;
+    if (fk == "zeros" || !p2p_probe(0, 1)) return 2;
+    auto pingpong = [&](unsigned* f0, unsigned* f1, unsigned* g0, unsigned* g1, double& us) -> bool {
+        // f0 / f1: card 0's / card 1's flag as each card writes the other's; g: the same flags as each card reads its own
+        unsigned* fl[2];
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaMalloc(&fl[c], 4));
+            CK(cudaMemset(fl[c], 0, 4));
+        }
+        const int R = 2000;
+        for (int pass = 0; pass < 2; ++pass) {   // a warm-up, then the measured one
+            for (int c = 0; c < 2; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaMemset(c ? g1 : g0, 0, 4));
+                CK(cudaDeviceSynchronize());
+            }
+            const auto t0 = std::chrono::steady_clock::now();
+            CK(cudaSetDevice(1));
+            k_pingpong<<<1, 32>>>(g1, f0, R, 0, fl[1]);
+            CK(cudaSetDevice(0));
+            k_pingpong<<<1, 32>>>(g0, f1, R, 1, fl[0]);
+            for (int c = 0; c < 2; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaDeviceSynchronize());
+            }
+            us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / R;
+            unsigned bad[2];
+            for (int c = 0; c < 2; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaMemcpy(&bad[c], fl[c], 4, cudaMemcpyDeviceToHost));
+            }
+            if (bad[0] || bad[1]) return false;
+        }
+        return true;
+    };
+    // P2P: each card's flag in its own memory, the other card stores into it (peer access is on after p2p_probe)
+    unsigned *d0, *d1;
+    CK(cudaSetDevice(0));
+    CK(cudaMalloc(&d0, 4));
+    CK(cudaSetDevice(1));
+    CK(cudaMalloc(&d1, 4));
+    double pus = 0, hus = 0;
+    if (!pingpong(d0, d1, d0, d1, pus)) return 3;
+    // host memory: both flags in one mapped allocation
+    unsigned* h;
+    CK(cudaHostAlloc(&h, 256, cudaHostAllocMapped | cudaHostAllocPortable));
+    unsigned *h0[2], *h1[2];
+    for (int c = 0; c < 2; ++c) {
+        CK(cudaSetDevice(c));
+        uint8_t* dp;
+        CK(cudaHostGetDevicePointer((void**) &dp, h, 0));
+        h0[c] = (unsigned*) dp, h1[c] = (unsigned*) (dp + 128);
+    }
+    // card 0 reads h0 and stores h1; card 1 reads h1 and stores h0 (each card through its own device pointer)
+    {
+        unsigned* fl[2];
+        for (int c = 0; c < 2; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaMalloc(&fl[c], 4));
+            CK(cudaMemset(fl[c], 0, 4));
+        }
+        const int R = 2000;
+        for (int pass = 0; pass < 2; ++pass) {
+            h[0] = 0, h[32] = 0;
+            const auto t0 = std::chrono::steady_clock::now();
+            CK(cudaSetDevice(1));
+            k_pingpong<<<1, 32>>>(h1[1], h0[1], R, 0, fl[1]);
+            CK(cudaSetDevice(0));
+            k_pingpong<<<1, 32>>>(h0[0], h1[0], R, 1, fl[0]);
+            for (int c = 0; c < 2; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaDeviceSynchronize());
+            }
+            hus = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / R;
+            unsigned bad[2];
+            for (int c = 0; c < 2; ++c) {
+                CK(cudaSetDevice(c));
+                CK(cudaMemcpy(&bad[c], fl[c], 4, cudaMemcpyDeviceToHost));
+            }
+            if (bad[0] || bad[1]) {   // (host memory's round trip unknown: no comparison, P2P stays)
+                hus = 0;
+                break;
+            }
+        }
+    }
+    if (fk == "slow") pus = 4 * hus + 5;
+    char buf[64];
+    const int len = std::snprintf(buf, sizeof buf, "%.3f %.3f\n", pus, hus);
+    if (write(fd, buf, (size_t) len) != len) return 6;
+    return 0;
+}
+// forks the child (before any CUDA call in this process) and waits for it (45 s at most); the answer in g_p2pchk
+static void p2p_check() {
+    if (const char* x = std::getenv("Q4E_XCHG"); x && std::string(x) == "host") return;
+    if (const char* e = std::getenv("Q4E_P2P_PROBE"); e && std::string(e) == "0") return;
+    if (const char* e = std::getenv("Q4E_P2P_CHECK"); e && std::string(e) == "0") return;
+    int p[2];
+    if (pipe(p) != 0) return;
+    std::fflush(stdout);
+    std::fflush(stderr);
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t pid = fork();
+    if (pid < 0) {
+        close(p[0]);
+        close(p[1]);
+        return;
+    }
+    if (pid == 0) {
+        close(p[0]);
+        int code = 6;
+        try {
+            code = p2p_child(p[1]);
+        } catch (const std::exception& e) {   // a CUDA error while using peer access: its text for the parent
+            const std::string m = std::string("err ") + e.what() + "\n";
+            if (write(p[1], m.data(), m.size()) < 0) {}
+            code = 7;
+        }
+        std::_Exit(code);
+    }
+    close(p[1]);
+    int st = 0;
+    bool done = false;
+    const int lim = std::getenv("Q4E_P2P_TIMEOUT") ? std::max(2, std::atoi(std::getenv("Q4E_P2P_TIMEOUT"))) : 45;   // seconds
+    while (!done && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(lim)) {
+        const pid_t w = waitpid(pid, &st, WNOHANG);
+        if (w == pid) done = true;
+        else std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    P2PCheck& r = g_p2pchk;
+    if (!done) {
+        kill(pid, SIGKILL);
+        waitpid(pid, &st, 0);
+        r.status = 5, r.why = "the check did not finish in " + std::to_string(lim) + " s (a peer copy or store hung)";
+    } else if (WIFSIGNALED(st)) {
+        r.status = 4, r.why = "the check's process died (signal " + std::to_string(WTERMSIG(st)) + ") while using peer access";
+    } else {
+        const int code = WIFEXITED(st) ? WEXITSTATUS(st) : 6;
+        r.status = code >= 0 && code <= 7 ? code : 6;
+        if (code == 7) {
+            char buf[512] = {};
+            const ssize_t got = read(p[0], buf, sizeof buf - 1);
+            std::string m = got > 4 ? std::string(buf + 4, (size_t) got - 4) : "?";
+            while (!m.empty() && m.back() == '\n') m.pop_back();
+            r.why = "a CUDA error while using peer access (" + m + ")";
+        } else if (code == 0) {
+            char buf[64] = {};
+            const ssize_t got = read(p[0], buf, sizeof buf - 1);
+            if (got <= 0 || std::sscanf(buf, "%lf %lf", &r.p2p_us, &r.host_us) != 2) r.status = 6, r.why = "no answer from the check";
+        } else if (code == 1) {
+            r.why = "the cards report no peer access";
+        } else if (code == 2) {
+            r.why = "a test copy between the cards came back as zeros (with an Intel IOMMU translating DMA, iommu=pt on the kernel command "
+                    "line usually fixes P2P)";
+        } else if (code == 3) {
+            r.why = "a card's stores into the other card's memory never arrived";
+        } else {
+            r.why = "the check could not run (exit " + std::to_string(code) + ")";
+        }
+    }
+    close(p[0]);
+    char ok[128];
+    std::snprintf(ok, sizeof ok, "works, a round trip %.2f us card to card, %.2f us through host memory", r.p2p_us, r.host_us);
+    std::fprintf(stderr, "q4e: P2P check (a child process, %.1f s): %s\n",
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), r.status == 0 ? ok : r.why.c_str());
+}
 }
 struct Engine {
     GgufMin g;
@@ -1541,7 +1746,7 @@ struct Engine {
         // Its row reader takes IQ4_NL (Unsloth) and Q6_K (Unsloth's UD-Q5_K_XL, 12 Dec); another table (ggml-org's Q4_K token_embd):
         // no fold
         const char* fv = std::getenv("Q4E_FOLD");
-        if (p2p && tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !(fv && std::string(fv) == "0")) {
+        if (tok_own && use_graph && (tok_embd->type == G_IQ4_NL || tok_embd->type == G_Q6_K) && !(fv && std::string(fv) == "0")) {
             if (cudaHostRegister((void*) tok_data, tok_embd->nbytes, cudaHostRegisterMapped | cudaHostRegisterPortable) == cudaSuccess) {
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));
@@ -1705,11 +1910,22 @@ struct Engine {
     }
     void setup_exchange() {
         const size_t sb = (size_t) XR * TMAX * N * 4;   // a window's partials (the single-token kernels use the first N of a slot)
+        if (p2p && pf::g_p2pchk.status > 0) {   // the child's check (pf::p2p_check) found peer access unusable: not even turned on here
+            p2p = false;
+            std::fprintf(stderr, "q4e: no P2P (%s): exchanges through host memory\n", pf::g_p2pchk.why.c_str());
+        }
         if (p2p) {   // card to card only where each card can reach the other's memory; else through host memory (the same bits)
             int a = 0, b = 0;
             CK(cudaDeviceCanAccessPeer(&a, k[0].dev, k[1].dev));
             CK(cudaDeviceCanAccessPeer(&b, k[1].dev, k[0].dev));
-            if (!a || !b) {
+            const char* xm = std::getenv("Q4E_XCHG");
+            const bool keep = xm && std::string(xm) == "p2p";   // Q4E_XCHG=p2p: card to card even when slower than host memory
+            const pf::P2PCheck& chk = pf::g_p2pchk;
+            if (a && b && !keep && chk.status == 0 && chk.host_us > 0 && chk.p2p_us > 1.25 * chk.host_us + 1.0) {
+                p2p = false;
+                std::fprintf(stderr, "q4e: P2P works but is slower than host memory here (a round trip %.2f against %.2f us): exchanges "
+                                     "through host memory (Q4E_XCHG=p2p keeps P2P)\n", chk.p2p_us, chk.host_us);
+            } else if (!a || !b) {
                 p2p = false;
                 std::fprintf(stderr, "q4e: the cards cannot reach each other's memory (no P2P): exchanges through host memory\n");
             } else if (!pf::p2p_probe(k[0].dev, k[1].dev)) {
@@ -1744,6 +1960,21 @@ struct Engine {
                 k[c].x_flag = (volatile unsigned*) (dp + 2 * sb + 128 * c);
                 k[c].r_slot = (float*) (dp + (1 - c) * sb);
                 k[c].r_flag = (volatile unsigned*) (dp + 2 * sb + 128 * (1 - c));
+            }
+            {   // the fold's argmax rows (13 Dec): each card's in mapped host memory, which the other card writes and it reads, as the
+                // 8-byte words' slots above (before, the fold ran only card to card: without P2P the MTP layer ran after each window,
+                // a host step between them; Q4E_FOLD=0 still turns the fold off)
+                const size_t fb = (size_t) XR * TMAX * 2 * 8;
+                uint8_t* hf;
+                CK(cudaHostAlloc((void**) &hf, 2 * fb, cudaHostAllocMapped | cudaHostAllocPortable));
+                std::memset(hf, 0, 2 * fb);
+                for (int c = 0; c < 2; ++c) {
+                    CK(cudaSetDevice(k[c].dev));
+                    uint8_t* dp;
+                    CK(cudaHostGetDevicePointer((void**) &dp, hf, 0));
+                    k[c].f_own = (unsigned long long*) (dp + c * fb);
+                    k[c].f_peer = (unsigned long long*) (dp + (1 - c) * fb);
+                }
             }
             return;
         }
@@ -4954,6 +5185,7 @@ int main(int argc, char** argv) {
     // default since 12.2) the read's kernels came in during the first prompt read and took ~35 MB a card the load had already given
     // away. CUDA_MODULE_LOADING set in the environment wins
     setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+    pf::p2p_check();   // (13 Dec) peer access tried in a child process first, before this one touches CUDA
     if (wants_serve(argc, argv)) {
         int code = 1;
         try {

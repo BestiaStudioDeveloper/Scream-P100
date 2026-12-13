@@ -27,9 +27,9 @@ inline float g_hscale = 1.f;
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
 template <class T>
-T* dmal(size_t n) {
+T* dmal(size_t n, const char* who = __builtin_FUNCTION()) {
     T* p;
-    CK(cudaMalloc(&p, (n ? n : 1) * sizeof(T)));
+    dev_malloc((void**) &p, (n ? n : 1) * sizeof(T), who);
     CK(cudaMemset(p, 0, (n ? n : 1) * sizeof(T)));
     return p;
 }

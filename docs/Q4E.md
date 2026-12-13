@@ -346,7 +346,8 @@ windows as fast or faster (UD-Q5_K_XL T 1 / 16: 8.37 / 45.46 ms against 8.32 / 4
 
 The config `setup.sh` writes for it: one conversation of 262,144 positions in two tiers (`Q4E_PF_CHUNK=1024`,
 `Q4E_KV_KEEP_TIER_MIB=1000`), 37,712 positions on the cards. 524,288 positions do not fit beside the window graphs (~0.28 GB),
-the drafter and the reader; the engine prints where its memory goes at load (`q4e: GB free on the cards after: ...`). On cards
+the drafter and the reader; the engine prints where its memory goes at load (`q4e: GB free on the cards after: ...`), and what
+is left once the slots' graphs and the parked pool are in too (`q4e serve: ... MB free on the cards when serving`). On cards
 with more memory, raise `--max-context` in the written config.
 
 Is it worth it? Not on 16 GB cards. Against UD-Q5_K_XL as the reference (llama.cpp's `llama-perplexity` on the CPU,
@@ -405,6 +406,9 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 | `Q4E_KV_KEEP_MIB` | 1500 | card memory left beside K/V when every position fits on the cards |
 | `Q4E_KV_CACHE` | as fits | at most this many positions on the cards (tests) |
 | `Q4E_OFF=q6x` | no pad | Q6_K experts padded to 224 bytes a superblock as before 12 Dec (the same bits; default `T_Q6_KX`: no pad, ~0.4 GB a card less in UD-Q5_K_XL) |
+| `Q4E_CKP_LOAD=0` | at load | the recurrent states' checkpoint (~33 MB a card) taken at the first prompt read's end, as before 13 Dec (issue #56: on a card the K/V and the slots had filled, that allocation failed) |
+| `Q4E_MEMLOG=1` | off | the cards' free memory after a prompt read and after its checkpoint, on stderr |
+| `CUDA_MODULE_LOADING` | `EAGER` | q4e sets `EAGER` unless the environment says otherwise: every kernel's code (~40 MB a card) is on the cards before the K/V cache takes what is left, not loaded during the first prompt read |
 | `Q4E_CKP_EVERY` | 65536 | positions between host checkpoints of a read |
 | `Q4E_PF_CHUNK` | by free memory | the read's chunk (4096 / 3072 / 2048; 2048 with `--batch` above 1) |
 | `Q4E_DRAFT_MIN_P` | 0.6 | the MTP draft gate |

@@ -839,17 +839,51 @@ void mv(const Card& k, const Mat& m, const float* x, float* y, float scale = 1.f
     });
 }
 
-float* dalloc(size_t n) {
+// a failed allocation says who asked, how much, and what the card had left (13 Dec, issue #56: "out of memory at
+// cudaMalloc(&p, n * 4)" did not say which of 45 allocations it was)
+void dev_malloc(void** p, size_t bytes, const char* who) {
+    const cudaError_t e = cudaMalloc(p, bytes);
+    if (e == cudaSuccess) return;
+    cudaGetLastError();
+    int dev = -1;
+    size_t f = 0, t = 0;
+    cudaGetDevice(&dev);
+    cudaMemGetInfo(&f, &t);
+    char b[256];
+    std::snprintf(b, sizeof b, "cuda: %s: %.1f MB for %s on card %d, %.1f MB free", cudaGetErrorString(e), bytes / 1e6, who, dev, f / 1e6);
+    throw std::runtime_error(b);
+}
+float* dalloc(size_t n, const char* who = __builtin_FUNCTION()) {
     float* p;
-    CK(cudaMalloc(&p, n * 4));
+    dev_malloc((void**) &p, n * 4, who);
     CK(cudaMemset(p, 0, n * 4));
     return p;
 }
-__half* halloc(size_t n) {
+__half* halloc(size_t n, const char* who = __builtin_FUNCTION()) {
     __half* p;
-    CK(cudaMalloc(&p, n * 2));
+    dev_malloc((void**) &p, n * 2, who);
     CK(cudaMemset(p, 0, n * 2));
     return p;
+}
+// Q4E_MEMLOG=1 (13 Dec): the cards' free memory at a few points of a request, on stderr
+inline bool memlog_on() {
+    static const bool v = [] { const char* e = std::getenv("Q4E_MEMLOG"); return e && std::string(e) == "1"; }();
+    return v;
+}
+inline void memlog(const char* what) {
+    if (!memlog_on()) return;
+    int cur = 0;
+    cudaGetDevice(&cur);
+    std::string s;
+    for (int d = 0; d < 2; ++d) {
+        size_t f = 0, t = 0;
+        if (cudaSetDevice(d) != cudaSuccess || cudaMemGetInfo(&f, &t) != cudaSuccess) continue;
+        char b[48];
+        std::snprintf(b, sizeof b, "%s card %d %.1f MB", s.empty() ? "" : ",", d, f / 1e6);
+        s += b;
+    }
+    cudaSetDevice(cur);
+    std::fprintf(stderr, "q4e: memory free (%s):%s\n", what, s.c_str());
 }
 // Q4E_NUMA=1 (7 Dec, N1; off by default): a card's own page-locked host memory (the K/V's host tier, QSA's raw keys, the parked
 // conversations) on the NUMA node the card hangs off (its PCI device's numa_node), as most two-socket P100 boards have one card a
@@ -1499,6 +1533,7 @@ struct Engine {
             CK(cudaHostAlloc(&k[c].h_pos, 4, cudaHostAllocDefault));
         }
         setup_exchange();
+        if (const char* e = std::getenv("Q4E_CKP_LOAD"); !(e && std::string(e) == "0")) alloc_ckpt();
         alloc_kv();
         std::fprintf(stderr, "q4e: exchange through %s, %s\n", p2p ? "card to card (p2p)" : "page-locked host memory",
                      use_graph ? "one CUDA graph a card a token" : "no graphs");
@@ -1752,6 +1787,17 @@ struct Engine {
             if (L.conv_st) f(L.conv_st, o, (size_t) 3 * 4096), o += (size_t) 3 * 4096;
             if (L.S) f(L.S, o, (size_t) 16 * HS * HS), o += (size_t) 16 * HS * HS;
             if (L.ple_hist) f(L.ple_hist, o, (size_t) 9 * D), o += (size_t) 9 * D;
+        }
+    }
+    // the checkpoint's room (~33 MB a card) is taken at load, before alloc_kv gives the rest to the K/V (13 Dec, issue #56: taken at
+    // the end of the first prompt read it found no room on a card the K/V and the slots had filled; Q4E_CKP_LOAD=0: at first use)
+    void alloc_ckpt() {
+        for (auto& kc : k) {
+            CK(cudaSetDevice(kc.dev));
+            if (kc.ck) continue;
+            size_t n = 0;
+            each_state(kc, [&](float*, size_t o, size_t m) { n = o + m; });
+            kc.ck = dalloc(n);
         }
     }
     void save_ckpt() {
@@ -4109,8 +4155,9 @@ class Served : public ServeEngine {
         // Strata's server cuts a reply at its thinking budget and sends the prompt again with the thinking, which goes back there
         // (11 Dec: without it a parked prompt that came back read all 15,845 tokens again, 9 s, instead of the thinking's 1,007)
         bool ck_new = false;
+        memlog("the read done");
         for (int i = start; i < n;) {
-            if (i == n - 1 && (n > 1 || en.ck_pos != pos0)) en.save_ckpt(), ck_new = true;
+            if (i == n - 1 && (n > 1 || en.ck_pos != pos0)) en.save_ckpt(), ck_new = true, memlog("the checkpoint saved");
             const int T = i < n - 1 ? std::min(TMAX, n - 1 - i) : 1;
             en.window(ids + i, T, pos0 + i, nx.data(), nullptr);
             nxt = nx[T - 1];
@@ -4875,6 +4922,18 @@ int serve_main(int argc, char** argv) {
             CK(cudaSetDevice(kc.dev));
             en.park_pool[kc.c] = (uint8_t*) host_alloc(Engine::park_cap(), cudaHostAllocPortable);
         }
+    {   // (13 Dec, issue #56) what the cards really have left once everything is in: the slots' graphs and the parked pool come after
+        // the lines above (on two P100 they took ~150-200 MB a card), and a request needs a little at first use
+        size_t fr = SIZE_MAX;
+        for (auto& kc : en.k) {
+            CK(cudaSetDevice(kc.dev));
+            size_t f, t;
+            CK(cudaMemGetInfo(&f, &t));
+            fr = std::min(fr, f);
+        }
+        std::fprintf(stderr, "q4e serve: %.0f MB free on the cards when serving%s\n", fr / 1e6,
+                     fr < (64u << 20) ? " - few: raise Q4E_KV_KEEP_TIER_MIB (two tiers) or Q4E_KV_KEEP_MIB, or lower Q4E_PARK_MIB" : "");
+    }
     std::fprintf(stderr, "q4e serve: loaded in %.1f s, spec %d, lookup %d, max context %d\n",
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), a.spec, a.lookup, MAXPOS);
     ServeArgs b = a;
@@ -4891,6 +4950,10 @@ int serve_main(int argc, char** argv) {
 
 int main(int argc, char** argv) {
     using namespace q4e;
+    // (13 Dec, issue #56) every kernel's code on the cards before the K/V takes what is left: with CUDA's lazy loading (the
+    // default since 12.2) the read's kernels came in during the first prompt read and took ~35 MB a card the load had already given
+    // away. CUDA_MODULE_LOADING set in the environment wins
+    setenv("CUDA_MODULE_LOADING", "EAGER", 0);
     if (wants_serve(argc, argv)) {
         int code = 1;
         try {

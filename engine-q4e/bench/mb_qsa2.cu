@@ -2,7 +2,8 @@
 // QSA attention: T tokens at a depth of ~36k, each over its 2,048-2,051 sorted positions (512 blocks of 4 in block order and its own
 // incomplete block's, neighbouring tokens' blocks mostly the same, some in runs of 16 blocks = 64 positions), 8 heads x 256 dims, f16 K
 // and V, G blocks a token. Every part (m, l and the sums of every block of every token) must be the same bits: the count of differing
-// floats is printed for every case and must be 0. Times: median of R runs, us a token (one launch each, the combine not included).
+// floats is printed for every case (k_pf_qsap<true> against k_pf_qsa<true>, k_pf_qsa2 against both) and must be 0. Times: median of R
+// runs, us a token (one launch each, the combine not included), k_pf_qsa2 also as a share of k_pf_qsap<true>.
 // Cases:
 //   1. one tier (the card's rows), G = 2 timed, G = 1, 3, 4 checked
 //   2. two tiers through kt: a block table with half the blocks in random slots of the card's rows, the rest from the "host" rows
@@ -200,25 +201,39 @@ int main(int argc, char** argv) {
         return ts[ts.size() / 2];
     };
     size_t bad = 0;
+    // the three kernels' parts (and times) of one case: k_pf_qsap<true> against k_pf_qsa<true>, k_pf_qsa2 against both (k_pf_qsap<true>
+    // is the engine's default, Q4E_PF_QSAP on since 8 Dec)
+    auto report = [&](const char* tag, const std::vector<float>* h, const float* tt, bool timed) {
+        const size_t pa = ndiff(h[QSAP], h[QSA], "k_pf_qsap<true> against k_pf_qsa<true>");
+        const size_t qa = ndiff(h[QSA2], h[QSA], "k_pf_qsa2 against k_pf_qsa<true>");
+        const size_t qp = ndiff(h[QSA2], h[QSAP], "k_pf_qsa2 against k_pf_qsap<true>");
+        bad += pa + qa + qp;
+        if (timed) {
+            std::printf("  %s  k_pf_qsa<true>   %7.2f us a token\n", tag, tt[QSA]);
+            std::printf("  %s  k_pf_qsap<true>  %7.2f us a token (%5.1f %% of k_pf_qsa)                      differing floats: %zu against k_pf_qsa\n",
+                        tag, tt[QSAP], 100.f * tt[QSAP] / tt[QSA], pa);
+            std::printf("  %s  k_pf_qsa2        %7.2f us a token (%5.1f %% of k_pf_qsap, %5.1f %% of k_pf_qsa)  differing floats: %zu against k_pf_qsap, %zu against "
+                        "k_pf_qsa\n",
+                        tag, tt[QSA2], 100.f * tt[QSA2] / tt[QSAP], 100.f * tt[QSA2] / tt[QSA], qp, qa);
+        } else
+            std::printf("  %s  differing floats: k_pf_qsap against k_pf_qsa %zu, k_pf_qsa2 against k_pf_qsap %zu, against k_pf_qsa %zu\n", tag, pa, qp,
+                        qa);
+    };
+    char tag[64];
 
     // ---- 1. one tier
     Data d = make_data(T, R0, rng);
     std::printf("1. one tier (the card's rows), depth %d\n", R0);
     for (int G : {2, 1, 3, 4}) {
-        std::vector<float> ref;
-        float tref = 0.f;
+        std::vector<float> h[3];
+        float tt[3] = {0.f, 0.f, 0.f};
         for (Kern k : {QSA, QSAP, QSA2}) {
             auto run = [&] { launch(k, dim3(G, T), st, d.q, d.K, d.V, d.pl, d.pln, QSA_PL, scale, part); };
-            const std::vector<float> h = get(G, T, run);
-            const float tt = G == 2 ? timeit(T, run) : 0.f;
-            size_t nd = 0;
-            if (k == QSA) ref = h, tref = tt;
-            else nd = ndiff(h, ref, kname[k]);
-            bad += nd;
-            if (G == 2) std::printf("  G %d  %-16s %7.2f us a token (%5.1f %%)  differing floats against k_pf_qsa<true>: %zu\n", G, kname[k], tt,
-                                    100.f * tt / tref, nd);
-            else if (k != QSA) std::printf("  G %d  %-16s differing floats against k_pf_qsa<true>: %zu\n", G, kname[k], nd);
+            h[k] = get(G, T, run);
+            if (G == 2) tt[k] = timeit(T, run);
         }
+        std::snprintf(tag, sizeof tag, "G %d", G);
+        report(tag, h, tt, G == 2);
     }
 
     // ---- 2. two tiers: half the blocks on the card in random slots (kv_at through kt.bt), the rest the "host" rows (device memory
@@ -246,23 +261,17 @@ int main(int argc, char** argv) {
         const int G = 2;
         auto run1 = [&] { launch(QSA, dim3(G, T), st, d.q, d.K, d.V, d.pl, d.pln, QSA_PL, scale, part); };
         const std::vector<float> one = get(G, T, run1);
-        std::vector<float> ref;
-        float tref = 0.f;
+        std::vector<float> h[3];
+        float tt[3] = {0.f, 0.f, 0.f};
         for (Kern k : {QSA, QSAP, QSA2}) {
             auto run = [&] { launch(k, dim3(G, T), st, d.q, Kc, Vc, d.pl, d.pln, QSA_PL, scale, part, kt); };
-            const std::vector<float> h = get(G, T, run);
-            const float tt = timeit(T, run);
-            size_t nd = 0;
-            if (k == QSA) {
-                ref = h, tref = tt;
-                const size_t n1 = ndiff(h, one, "k_pf_qsa<true> two tiers against one");
-                std::printf("  (k_pf_qsa<true> through kt against one tier: %zu differing floats)\n", n1);
-                bad += n1;
-            } else nd = ndiff(h, ref, kname[k]);
-            bad += nd;
-            std::printf("  G %d  %-16s %7.2f us a token (%5.1f %%)  differing floats against k_pf_qsa<true>: %zu\n", G, kname[k], tt, 100.f * tt / tref,
-                        nd);
+            h[k] = get(G, T, run);
+            tt[k] = timeit(T, run);
         }
+        const size_t n1 = ndiff(h[QSA], one, "k_pf_qsa<true> two tiers against one");
+        std::printf("  (k_pf_qsa<true> through kt against one tier: %zu differing floats)\n", n1);
+        bad += n1;
+        report("G 2", h, tt, true);
         CK(cudaFree(Kc));
         CK(cudaFree(Vc));
         CK(cudaFree(dbt));
@@ -299,7 +308,7 @@ int main(int argc, char** argv) {
             one = get(G, T3, run);
         }
         for (int ga = 0; ga < 2; ++ga) {
-            std::vector<float> ref;
+            std::vector<float> h[3];
             for (Kern k : {QSA, QSAP, QSA2}) {
                 auto run = [&] {
                     for (int s = 0; s < nseg; ++s) {
@@ -314,27 +323,22 @@ int main(int argc, char** argv) {
                         launch(k, dim3(G, T3), st, e.q, e.K, e.V, e.pl, e.pln, QSA_PL, scale, part, kt, s, s + 1, Ks, Vs, ga ? map : nullptr);
                     }
                 };
-                const std::vector<float> h = get(G, T3, run);
-                size_t nd = 0;
-                if (k == QSA) {
-                    ref = h;
-                    const size_t n1 = ndiff(h, one, "k_pf_qsa<true> by segments against one launch");
-                    std::printf("  (%s: k_pf_qsa<true> by segments against one launch over the card's rows: %zu differing floats)\n",
-                                ga ? "gathered" : "whole segments", n1);
-                    bad += n1;
-                } else nd = ndiff(h, ref, kname[k]);
-                bad += nd;
-                if (k != QSA)
-                    std::printf("  %s, G %d  %-16s differing floats against k_pf_qsa<true>: %zu\n", ga ? "gathered (smap)" : "whole segments", G,
-                                kname[k], nd);
+                h[k] = get(G, T3, run);
             }
+            const size_t n1 = ndiff(h[QSA], one, "k_pf_qsa<true> by segments against one launch");
+            std::printf("  (%s: k_pf_qsa<true> by segments against one launch over the card's rows: %zu differing floats)\n",
+                        ga ? "gathered" : "whole segments", n1);
+            bad += n1;
+            report(ga ? "gathered (smap), G 2" : "whole segments, G 2", h, nullptr, false);
         }
         // the one-launch path at this depth (two segments in one launch)
-        for (Kern k : {QSAP, QSA2}) {
-            auto run = [&] { launch(k, dim3(G, T3), st, e.q, e.K, e.V, e.pl, e.pln, QSA_PL, scale, part); };
-            const size_t nd = ndiff(get(G, T3, run), one, kname[k]);
-            bad += nd;
-            std::printf("  one launch over both segments, G %d  %-16s differing floats against k_pf_qsa<true>: %zu\n", G, kname[k], nd);
+        {
+            std::vector<float> h[3];
+            for (Kern k : {QSA, QSAP, QSA2}) {
+                auto run = [&] { launch(k, dim3(G, T3), st, e.q, e.K, e.V, e.pl, e.pln, QSA_PL, scale, part); };
+                h[k] = get(G, T3, run);
+            }
+            report("one launch over both segments, G 2", h, nullptr, false);
         }
     }
     std::printf(bad ? "FAILED: %zu differing floats in all\n" : "all parts the same bits\n", bad);

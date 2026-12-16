@@ -1694,7 +1694,9 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 // softmax, its V steps.
 // - a step's 8 rows go through shared memory as f32: warp w loads rows 4 w .. 4 w + 3 whole (16 bytes a lane, a row a load, where
 //   k_pf_qsa's K loads take 8 bytes of 32 rows), converts every value once and stores dims 32 ds + 4 i of a row at
-//   buf[row][8 ds + ((i + ds) & 7)] (no bank conflicts); the next step's rows are loaded while this one is used
+//   buf[row][8 ds + ((i + ds) & 7)] (no bank conflicts); the next step's rows are loaded while this one is used. Lane j resolves
+//   tile entry j's row (list, block table or staging map) once a tile, while the tile before is used; a step's loads take the rows
+//   from it by shuffle (16 Dec, sm_75: 10.0 -> 8.0 us a token at ~36k against the list read before each step's loads)
 // - scores: thread (ds, kp) = (tid & 7, tid >> 3 & 3) of warp w keeps q of heads 4 w .. 4 w + 3, dims 32 ds .. 32 ds + 31 in 128
 //   registers and makes keys 2 kp, 2 kp + 1 of the step: k_pf_qsa's slice-ds sums (0, then + q_d k_d for d = 32 ds .. 32 ds + 31 in
 //   order), into P[key][slice ds, heads 4 w ..] (slot (2 ds + (w ^ ds >> 2)) ^ (key & 7): no bank conflicts)
@@ -1702,7 +1704,10 @@ __global__ void __launch_bounds__(256, VH ? 2 : 1) k_pf_qsap(const float* __rest
 //   scale and mask, the max and sum butterflies, m and l; e and fo into P's slots this thread has read (e of key j: P[j][w ^ (j & 7)],
 //   fo: P[0][2 + w])
 // - sums: thread tid keeps dims 4 tid .. 4 tid + 3 of all 8 heads, times fo once a tile, then + e_j v_j over the tile's keys in order
-// 16 KB of shared memory and <= 255 registers: four blocks an SM
+// Only the work's split, the loads and the staging differ: every product, sum, max, exp and their order are k_pf_qsa's (its PTX: fma
+// chains from 0, add.f32 of the slices from 0, mul / selp / sub / ex2 a head, l = fma(l, fo, lt fc), acc *= fo, acc = fma(e, v, acc)),
+// so the parts are the same bits (bench/mb_qsa2.cu: one tier, two tiers through kt, staged segments whole and gathered, G 1-4).
+// 16 KB of shared memory and <= 255 registers (sm_60: 252, no spills): four blocks an SM
 __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv, const __half* __restrict__ K, const __half* __restrict__ V,
                                                    const int* __restrict__ pl, const int* __restrict__ pln, int plstride, float scale,
                                                    float* __restrict__ part, KvTier kt = KvTier{}, int seg0 = 0, int seg1 = 1 << 20,
@@ -1763,19 +1768,27 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
         }
     };
     b = seg_end(0), nt = (b - a + 31) / 32, tile = ((g % G) + G) % G;
-    // a step's rows: tile entries 8 k + 4 w + r (r < 4) of K (v false) or V; past the tile's end the segment's first position's row,
-    // as k_pf_qsa
+    // a tile's rows: lane's entry j0 + lane resolved once a tile, a phase ahead (>= 0: a row of the card's K / V, or of the staging
+    // with Ks; < 0: ~position in host memory); past the tile's end the segment's first position's row, as k_pf_qsa
+    auto rows = [&](int j0, int jn, int sg) {
+        const int pos = lane < jn ? plist[j0 + lane] : sg * QSA_SEG;
+        Q4E_ASSERT(!Ks || (pos >= sg * QSA_SEG && pos < (sg + 1) * QSA_SEG), "q4e chk: k_pf_qsa2 token %d entry %d of %d position %d segment %d\n",
+                   t, j0 + lane, n, pos, sg);
+        Q4E_ASSERT(pos >= 0 && pos < (1 << 21), "q4e chk: k_pf_qsa2 position %d\n", pos);
+        if (Ks) return (int) seg_row(smap, pos, sg);
+        if (!kt.bt) return pos;
+        const int sl = kt.bt[pos >> 2];
+        return sl >= 0 ? sl * 4 + (pos & 3) : ~pos;
+    };
+    // a step's rows of K (v false) or V: tile entries 8 k + 4 w + r (r < 4) of the tile whose rows rr has
     uint4 raw[4];
-    auto load = [&](int j0, int jn, int sg, int k, bool v) {
+    auto load = [&](int rr, int k, bool v) {
         const __half* stg = v ? Vs : Ks;
         const __half *cd = v ? V : K, *hs = v ? kt.Vh : kt.Kh;
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            const int j = 8 * k + 4 * w + r;
-            const int pos = j < jn ? plist[j0 + j] : sg * QSA_SEG;
-            Q4E_ASSERT(!stg || (pos >= sg * QSA_SEG && pos < (sg + 1) * QSA_SEG), "q4e chk: k_pf_qsa2 token %d entry %d of %d position %d segment %d\n",
-                       t, j0 + j, n, pos, sg);
-            const __half* rp = stg ? stg + seg_row(smap, pos, sg) * 256 : kv_at(cd, hs, kt.bt, pos);
+            const int x = __shfl_sync(0xffffffffu, rr, 8 * k + 4 * w + r);
+            const __half* rp = (stg ? stg : x >= 0 ? cd : hs) + (size_t) (x >= 0 ? x : ~x) * 256;
             raw[r] = *(const uint4*) (rp + 8 * lane);
         }
     };
@@ -1789,30 +1802,19 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
     };
     const int vq = 8 * (tid >> 3) + (((tid & 7) + (tid >> 3)) & 7);   // dims 4 tid .. 4 tid + 3 in a row of buf
     bool have = settle();
-    int cj0 = 0, cjn = 0, cs = 0, ck = 0;   // the step: tile entries [cj0, cj0 + cjn) of segment cs, step ck, of K or V (cv)
-    bool cv = false;
+    int cjn = 0, rc = 0;   // the tile: its entries' count, its rows
     if (have) {
-        cj0 = a + (tile - tb) * 32, cjn = min(32, b - cj0), cs = s;
-        load(cj0, cjn, cs, 0, false);
+        const int cj0 = a + (tile - tb) * 32;
+        cjn = min(32, b - cj0), rc = rows(cj0, cjn, s);
+        load(rc, 0, false);
     }
     while (have) {
         const int nst = (cjn + 7) >> 3;   // the tile's steps of K (and of V)
-        int nj0 = cj0, njn = cjn, ns = cs, nk = ck + 1;   // the next step
-        bool nv = cv, more = true;
-        if (nk >= nst) {
-            nk = 0;
-            if (!cv) nv = true;
-            else {
-                tile += G;
-                more = settle();
-                if (more) nj0 = a + (tile - tb) * 32, njn = min(32, b - nj0), ns = s, nv = false;
-            }
-        }
-        __syncthreads();   // the last step's rows are read
-        store();
-        __syncthreads();
-        if (more) load(nj0, njn, ns, nk, nv);
-        if (!cv) {   // scores: keys 8 ck + 2 kp + e (e < 2) of heads 4 w .., slice ds
+        for (int k = 0; k < nst; ++k) {   // scores: keys 8 k + 2 kp + e (e < 2) of heads 4 w .., slice ds
+            __syncthreads();   // the last step's rows are read
+            store();
+            __syncthreads();
+            load(rc, k + 1 < nst ? k + 1 : 0, k + 1 == nst);   // the next step's: K, after the last V's first
             float sc[2][4];
 #pragma unroll
             for (int e = 0; e < 2; ++e)
@@ -1836,40 +1838,54 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
             }
 #pragma unroll
             for (int e = 0; e < 2; ++e) {
-                const int key = 8 * ck + 2 * kp + e;
+                const int key = 8 * k + 2 * kp + e;
                 P[key][(2 * ds + (w ^ (ds >> 2))) ^ (key & 7)] = make_float4(sc[e][0], sc[e][1], sc[e][2], sc[e][3]);
             }
-            if (ck == nst - 1) {
-                __syncthreads();   // the tile's slice sums
-                const int jn = cjn;
-                float sv[4] = {0.f, 0.f, 0.f, 0.f};
+        }
+        // the next tile and its rows (read while this one's softmax and sums are made)
+        tile += G;
+        const bool more = settle();
+        int njn = cjn, rn = rc;
+        if (more) {
+            const int nj0 = a + (tile - tb) * 32;
+            njn = min(32, b - nj0), rn = rows(nj0, njn, s);
+        }
+        __syncthreads();   // the tile's slice sums
+        {
+            const int jn = cjn;
+            float sv[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
-                for (int s8 = 0; s8 < 8; ++s8) {
-                    const float4 p = P[lane][(2 * s8 + (w ^ (s8 >> 2))) ^ (lane & 7)];
-                    sv[0] += p.x, sv[1] += p.y, sv[2] += p.z, sv[3] += p.w;
-                }
-                float ef[4], fof[4];
-#pragma unroll
-                for (int h = 0; h < 4; ++h) {   // k_pf_qsa's softmax of head 4 w + h
-                    const float sh = lane < jn ? sv[h] * scale : -INFINITY;
-                    float mt = sh;
-#pragma unroll
-                    for (int o = 16; o; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
-                    const float ev = lane < jn ? __expf(sh - mt) : 0.f;
-                    float lt = ev;
-#pragma unroll
-                    for (int o = 16; o; o >>= 1) lt += __shfl_xor_sync(0xffffffffu, lt, o);
-                    const float nm = fmaxf(m[h], mt), fo = __expf(m[h] - nm), fc = __expf(mt - nm);
-                    l[h] = __fmaf_rn(l[h], fo, __fmul_rn(lt, fc));   // k_pf_qsa's l * fo + lt * fc as nvcc contracts it there
-                    m[h] = nm;
-                    ef[h] = ev * fc;
-                    fof[h] = fo;
-                }
-                P[lane][w ^ (lane & 7)] = make_float4(ef[0], ef[1], ef[2], ef[3]);
-                if (lane == 0) P[0][2 + w] = make_float4(fof[0], fof[1], fof[2], fof[3]);
+            for (int s8 = 0; s8 < 8; ++s8) {
+                const float4 p = P[lane][(2 * s8 + (w ^ (s8 >> 2))) ^ (lane & 7)];
+                sv[0] += p.x, sv[1] += p.y, sv[2] += p.z, sv[3] += p.w;
             }
-        } else {   // sums: the step's keys 8 ck + j (j < 8) of the tile, in order
-            if (ck == 0) {
+            float ef[4], fof[4];
+#pragma unroll
+            for (int h = 0; h < 4; ++h) {   // k_pf_qsa's softmax of head 4 w + h
+                const float sh = lane < jn ? sv[h] * scale : -INFINITY;
+                float mt = sh;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
+                const float ev = lane < jn ? __expf(sh - mt) : 0.f;
+                float lt = ev;
+#pragma unroll
+                for (int o = 16; o; o >>= 1) lt += __shfl_xor_sync(0xffffffffu, lt, o);
+                const float nm = fmaxf(m[h], mt), fo = __expf(m[h] - nm), fc = __expf(mt - nm);
+                l[h] = __fmaf_rn(l[h], fo, __fmul_rn(lt, fc));   // k_pf_qsa's l * fo + lt * fc as nvcc contracts it there
+                m[h] = nm;
+                ef[h] = ev * fc;
+                fof[h] = fo;
+            }
+            P[lane][w ^ (lane & 7)] = make_float4(ef[0], ef[1], ef[2], ef[3]);
+            if (lane == 0) P[0][2 + w] = make_float4(fof[0], fof[1], fof[2], fof[3]);
+        }
+        for (int k = 0; k < nst; ++k) {   // sums: keys 8 k + j (j < 8) of the tile, in order
+            __syncthreads();   // the last step's rows are read (and the softmax's e and fo written)
+            store();
+            __syncthreads();
+            const bool last = k + 1 == nst;
+            load(last ? rn : rc, last ? 0 : k + 1, !last);   // the next step's: V, after the last the next tile's first K (or rows read)
+            if (k == 0) {
                 const float4 f0 = P[0][2], f1 = P[0][3];
                 const float f[8] = {f0.x, f0.y, f0.z, f0.w, f1.x, f1.y, f1.z, f1.w};
 #pragma unroll
@@ -1878,7 +1894,7 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
                     for (int c = 0; c < 4; ++c) acc[h][c] *= f[h];
             }
             auto add = [&](int j) {
-                const int key = 8 * ck + j;
+                const int key = 8 * k + j;
                 const float4 v = buf[j][vq], e0 = P[key][j], e1 = P[key][1 ^ j];
                 const float e[8] = {e0.x, e0.y, e0.z, e0.w, e1.x, e1.y, e1.z, e1.w};
 #pragma unroll
@@ -1889,16 +1905,16 @@ __global__ void __launch_bounds__(64, 4) k_pf_qsa2(const float* __restrict__ qkv
                     acc[h][3] += e[h] * v.w;
                 }
             };
-            if (8 * ck + 8 <= cjn) {
+            if (8 * k + 8 <= cjn) {
 #pragma unroll
                 for (int j = 0; j < 8; ++j) add(j);
             } else {
 #pragma unroll
                 for (int j = 0; j < 8; ++j)
-                    if (8 * ck + j < cjn) add(j);
+                    if (8 * k + j < cjn) add(j);
             }
         }
-        cj0 = nj0, cjn = njn, cs = ns, ck = nk, cv = nv, have = more;
+        cjn = njn, rc = rn, have = more;
     }
 #pragma unroll
     for (int h = 0; h < 8; ++h) {
@@ -1931,7 +1947,7 @@ inline bool qsa_pf() {   // k_pf_qsap unless Q4E_PF_QSAP=0 (8 Dec: the same bits
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSAP"); return !(e && std::string(e) == "0"); }();
     return v;
 }
-inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1 (16 Dec: k_pf_qsa's parts bit for bit; bench/mb_qsa2.cu)
+inline bool qsa2_on() {   // k_pf_qsa2 with Q4E_PF_QSA2=1, before Q4E_PF_QSAP (16 Dec: the parts of k_pf_qsa and k_pf_qsap bit for bit; bench/mb_qsa2.cu)
     static const bool v = [] { const char* e = std::getenv("Q4E_PF_QSA2"); return e && std::string(e) == "1"; }();
     return v;
 }

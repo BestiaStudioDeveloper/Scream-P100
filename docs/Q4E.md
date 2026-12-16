@@ -445,6 +445,9 @@ On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=n
 | `a3p` | 8 Dec | the windows' attention loads its next tile's K / V rows while it sums the current one |
 
 `Q4E_PF_QSAP=0` turns off the read's counterpart of `a3p` (`k_pf_qsap`, on since 8 Dec: the 36k read −2 %, 137k −1.8 %).
+`Q4E_PF_QSA2=1` (16 Dec, off by default) runs the read's QSA attention as `k_pf_qsa2` instead: 64 threads a block, q in registers,
+whole K / V rows through shared memory, the same parts bit for bit (`bench/mb_qsa2.cu`; not yet timed on a P100, a GTX 1660 SUPER
+takes 44 % of `k_pf_qsa`'s time at ~36k).
 `Q4E_NUMA=1` puts each card's host memory (the K/V tier, the raw keys, the parked conversations) on the card's own NUMA node,
 an alternative to `run.sh`'s `numactl --interleave=all` (the same speed on our board).
 

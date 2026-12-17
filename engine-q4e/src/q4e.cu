@@ -939,12 +939,31 @@ void* host_alloc(size_t bytes, unsigned flags) {
     CK(cudaHostRegister(h, bytes, cudaHostRegisterPortable | ((flags & cudaHostAllocMapped) ? cudaHostRegisterMapped : 0u)));
     return h;
 }
+// Registered host memory (host_alloc with Q4E_NUMA=1) has the host's address on the card only where the card can use it
+// (cudaDevAttrCanUseHostPointerForRegisteredMem: Pascal, not the Tesla M40 / sm_52). There the card's address of a mapped buffer
+// is another one, and host code that parks, brings back or moves a conversation reaches the buffer through hhost() (17 Dec: on
+// two M40s a memcpy from a raw-key buffer's card address ended the engine at the second conversation).
+inline std::map<uintptr_t, std::pair<uintptr_t, size_t>>& hmap_table() {   // card address -> host address, bytes
+    static std::map<uintptr_t, std::pair<uintptr_t, size_t>> m;
+    return m;
+}
+// the host's address of a mapped buffer (or a place in it) given by its card address; any other pointer as it is
+inline void* hhost(const void* d) {
+    const auto& m = hmap_table();
+    if (m.empty() || !d) return (void*) d;
+    auto it = m.upper_bound((uintptr_t) d);
+    if (it == m.begin()) return (void*) d;
+    --it;
+    const uintptr_t off = (uintptr_t) d - it->first;
+    return off < it->second.second ? (void*) (it->second.first + off) : (void*) d;
+}
 // f16 in mapped page-locked host memory, the device's pointer (QSA's raw keys: written a position, read back at most 3 a block)
 __half* hmapped(size_t n) {
     void* h = host_alloc(n * 2, cudaHostAllocMapped | cudaHostAllocPortable);
     std::memset(h, 0, n * 2);
     void* d;
     CK(cudaHostGetDevicePointer(&d, h, 0));
+    if (d != h) hmap_table()[(uintptr_t) d] = {(uintptr_t) h, n * 2};
     return (__half*) d;
 }
 
@@ -1704,14 +1723,21 @@ struct Engine {
 
     // a tensor's bytes copied into the process's own memory (8 threads): the page cache gives the mapping's pages to other work on
     // the server, and a token reads 16 random rows of PLE's 10.7 GB table (4 Dec: decode 61 instead of 107 tok/s with cold pages)
-    static const uint8_t* own_copy(const GTensor* t, std::unique_ptr<uint8_t[]>& own) {
-        own.reset(new uint8_t[t->nbytes]);
+    // pin (Q4E_TABLES_PIN=1, PLE's table; 17 Dec, two M40s in a server with 30 GB of RAM): the copy page-locked (host_alloc), so the
+    // kernel cannot swap it out. There the model's 36 GB read at load filled the page cache and the kernel swapped the tables out: a
+    // 36k read waited on the swap two thirds of its time (the cards idle) and took 94-158 s from run to run. The token table (1.1 GB)
+    // stays in own memory: the fold page-locks and maps it itself.
+    static bool tables_pin() { static const bool v = [] { const char* e = std::getenv("Q4E_TABLES_PIN"); return e && std::string(e) == "1"; }(); return v; }
+    static const uint8_t* own_copy(const GTensor* t, std::unique_ptr<uint8_t[]>& own, bool pin = false) {
+        uint8_t* dst;
+        if (pin) dst = (uint8_t*) host_alloc(t->nbytes, cudaHostAllocPortable);   // (for the process's life)
+        else own.reset(new uint8_t[t->nbytes]), dst = own.get();
         const size_t n = t->nbytes, part = (n + 7) / 8;
         std::vector<std::thread> th;
         for (size_t o = 0; o < n; o += part)
-            th.emplace_back([&, o] { std::memcpy(own.get() + o, t->data + o, std::min(part, n - o)); });
+            th.emplace_back([&, o] { std::memcpy(dst + o, t->data + o, std::min(part, n - o)); });
         for (auto& x : th) x.join();
-        return own.get();
+        return dst;
     }
 
     explicit Engine(const std::string& path) : g(path) {
@@ -1722,8 +1748,10 @@ struct Engine {
         if (const char* tr = std::getenv("Q4E_TABLES_RAM"); !tr || std::string(tr) != "0") {   // Q4E_TABLES_RAM=0: read the mapping
             const auto t0 = std::chrono::steady_clock::now();
             tok_data = own_copy(tok_embd, tok_own);
-            ple_data = own_copy(ple_tab, ple_own);
-            std::fprintf(stderr, "q4e: token and PLE tables in own memory (%.1f GB) in %.1f s\n", (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
+            ple_data = own_copy(ple_tab, ple_own, tables_pin());
+            std::fprintf(stderr, "q4e: token and PLE tables in own memory%s (%.1f GB) in %.1f s\n",
+                         tables_pin() ? ", PLE's page-locked" : "",
+                         (tok_embd->nbytes + ple_tab->nbytes) / 1e9,
                          std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         }
         ple_mult = g.ua("qwen4exp.ple.layer_multipliers");
@@ -3477,21 +3505,22 @@ struct Engine {
     void each_slot_buf(Card& kc, int s, int npos, F f) {
         const Card::Slot& S = kc.slots[(size_t) s];
         const KvTier none{};
+        // the host arrays (two tiers' rows, QSA's raw keys) by their host address (hhost: on an M40 not the card's)
         auto kv = [&](__half* K, __half* V, const KvTier& t) {
             if (!K) return;
-            f((void*) (t.bt ? t.Kh : K), (size_t) npos * HD * 2, false, t.bt != nullptr);
-            f((void*) (t.bt ? t.Vh : V), (size_t) npos * HD * 2, false, t.bt != nullptr);
+            f(t.bt ? hhost(t.Kh) : (void*) K, (size_t) npos * HD * 2, false, t.bt != nullptr);
+            f(t.bt ? hhost(t.Vh) : (void*) V, (size_t) npos * HD * 2, false, t.bt != nullptr);
         };
         for (size_t l = 0; l < kc.L.size(); ++l) {
             kv(S.Kc[l], S.Vc[l], s == 0 ? kc.L[l].kt : none);
-            if (S.Kraw[l]) f((void*) S.Kraw[l], (size_t) npos * IDX_D * 2, false, true);
+            if (S.Kraw[l]) f(hhost(S.Kraw[l]), (size_t) npos * IDX_D * 2, false, true);
             if (S.Kpool[l]) f((void*) S.Kpool[l], (size_t) (npos / 4) * IDX_D * 2, false, false);
             if (S.S[l]) f((void*) S.S[l], (size_t) 16 * HS * HS * 4, true, false);
             if (S.conv[l]) f((void*) S.conv[l], (size_t) 3 * 4096 * 4, true, false);
             if (S.ple[l]) f((void*) S.ple[l], (size_t) 9 * D * 4, true, false);
         }
         kv(S.mKc, S.mVc, s == 0 ? kc.mtp.kt : none);
-        if (S.mKraw) f((void*) S.mKraw, (size_t) npos * IDX_D * 2, false, true);
+        if (S.mKraw) f(hhost(S.mKraw), (size_t) npos * IDX_D * 2, false, true);
         if (S.mKpool) f((void*) S.mKpool, (size_t) (npos / 4) * IDX_D * 2, false, false);
     }
     // slot s's conversation into the parked ones (none shorter than Q4E_PARK_MIN, 256; not twice; the oldest go to make room).

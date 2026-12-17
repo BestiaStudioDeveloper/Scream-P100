@@ -13,6 +13,7 @@
 // TOKENS.json: [[ids of prompt 0], [ids of prompt 1], ...]; writes PREFIX.<n> (the first answer token's logits, f32, the whole
 // vocabulary) and, with --greedy, PREFIX.<n>.tok (N greedy tokens).
 #include <cuda_fp16.h>
+#include "q4e_sm52.cuh"   // __hfma2 on Maxwell (sm_52 builds only)
 #include <cuda_runtime.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>

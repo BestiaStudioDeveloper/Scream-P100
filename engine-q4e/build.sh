@@ -46,7 +46,10 @@ else B=${B:-$HERE/build}; fi
 mkdir -p "$B"
 # ARCH=sm_61: Titan Xp and other GP102 cards (Q4E_TITAN: docs/Q4E.md, "Titan Xp"); Q4E_NVFLAGS: more nvcc flags.
 # --p5000 is the P5000 path instead (Q4E_F32): sm_61 without Q4E_TITAN.
-TITAN=(); [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ] && TITAN=(-DQ4E_TITAN)
+# ARCH=sm_52: Tesla M40 (Maxwell, no f16 arithmetic): the same f32 prompt path as the Titan build, src/q4e_sm52.cuh's __hfma2
+TITAN=()
+if [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ]; then TITAN=(-DQ4E_TITAN); fi
+if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
 # the host files beside the long CUDA compile

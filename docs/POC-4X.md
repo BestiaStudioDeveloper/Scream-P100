@@ -203,8 +203,9 @@ Our IQ3_S 512k profile with these changes:
 | `FNX_PF_GATHER` | unset (ring) | `direct` | the prompt path's all-gather: each finished part stored straight into every card's host rows. Per chunk sum about 6 times the chunk's f16 rows go into the cards over the x4 link instead of 8 with the ring's forwarding (its host-to-host copies cross the link twice). Strata's AMD default for four cards; on NVIDIA we have not run it (Kenzu's three cards ran the ring): if reading misbehaves, `ring` is the fallback |
 | `FNX_PF_SP` | 1 | 0 | see above |
 | `FNX_PLE_RAM` | 1 (default) | 1, written out | the lookup table in RAM, not read from a disk behind the same chipset |
-| `FNX_PEER` | (none) | 1 | try peer access, fall back by itself; `0` forces the host exchange |
+| `FNX_PEER` | (none) | 1 | try peer access, fall back by itself; unset or `0`: the host exchange, no probe |
 | `FNX_PF_PEER` | (none) | not set (off) | `1`: the prompt path's sums and attention partials card to card (KaneQuah: reading 338 -> 889 tok/s); opt-in, see "Not done". Needs the probe to pass; with a translating IOMMU that takes `FNX_PEER_IOMMU_TRUST=1` |
+| `FNX_RING_GRID` | (none) | not set (the grid as before) | `80`: the window sums on up to one thread a pair (`ring_grid_patch.py`); the same bits. On one machine (2 x 2 P100 on two sockets, host exchange) card 0's sums took 1.6 ms instead of 2.2 in windows of 1 row and 2.8 instead of 4.3 at 3 rows, writing +1 to +2 % |
 | `--max-context` | 524288 (YaRN x2) | 262144 by default, no YaRN | the K/V pool grows into the experts' slots as a conversation gets longer (`FNX_ARENA`): at 512k up to about 3 GiB a card (a quarter of what experts get), at 256k half of that. Short conversations keep the same experts either way. `--context 512k` gives our production's 524,288 with YaRN, `--context 128k` 131,072 |
 
 Everything else is our production's (`FNX_PREFETCH_WANT=6`, `FNX_PF_JOBV=7`, `FNX_PF_TAIL_MIB=3000` ...). Not tuned for

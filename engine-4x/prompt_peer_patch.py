@@ -25,8 +25,8 @@ def rep(name, old, new):
 
 
 rep('engine.cu',
-    '        else std::fprintf(stderr, "fnx: FNX_PEER=0: the host exchange, no peer probe\\n");\n        peer_on = pd.use;\n        peer_parts = peer_on ? (int) env_int("FNX_PEER_PARTS", 3) : 0;\n        if (peer_on && (peer_parts < 1 || peer_parts > 3)) throw std::runtime_error("FNX_PEER_PARTS: 1, 2 or 3");\n',
-    '        else std::fprintf(stderr, "fnx: FNX_PEER=0: the host exchange, no peer probe\\n");\n        peer_on = pd.use;\n        peer_on_ = pd.use;\n        peer_parts = peer_on ? (int) env_int("FNX_PEER_PARTS", 3) : 0;\n        if (peer_on && (peer_parts < 1 || peer_parts > 3)) throw std::runtime_error("FNX_PEER_PARTS: 1, 2 or 3");\n')
+    '        else std::fprintf(stderr, "fnx: FNX_PEER off: the host exchange, no peer probe\\n");\n        peer_on = pd.use;\n        peer_parts = peer_on ? (int) env_int("FNX_PEER_PARTS", 3) : 0;\n        if (peer_on && (peer_parts < 1 || peer_parts > 3)) throw std::runtime_error("FNX_PEER_PARTS: 1, 2 or 3");\n',
+    '        else std::fprintf(stderr, "fnx: FNX_PEER off: the host exchange, no peer probe\\n");\n        peer_on = pd.use;\n        peer_on_ = pd.use;\n        peer_parts = peer_on ? (int) env_int("FNX_PEER_PARTS", 3) : 0;\n        if (peer_on && (peer_parts < 1 || peer_parts > 3)) throw std::runtime_error("FNX_PEER_PARTS: 1, 2 or 3");\n')
 
 rep('engine.hpp',
     '\nclass Engine {\npublic:\n    // lanes: how many add_lane() blocks the K/V pool has room for on top of max_ctx positions\n',

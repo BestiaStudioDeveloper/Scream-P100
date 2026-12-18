@@ -49,6 +49,9 @@ case "${1:-}" in
 esac
 MODEL=${MODEL:-fnx}
 case $MODEL in fnx|q35) ;; *) echo "build.sh: MODEL=$MODEL: fnx (Qwen3.8-Flash-Next) or q35 (Qwen4-35B-A3B)" >&2; exit 1;; esac
+if [ "$V4X" = 1 ] && [ "$MODEL" != fnx ]; then
+  echo "build.sh: --4x builds Flash-Next only (MODEL=fnx): engine-4x/'s patches were not tried with MODEL=$MODEL" >&2; exit 1
+fi
 if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 CARDS=2
 if [ "$V4X" = 1 ]; then B=${B_4X:-$HERE/build-4x}; CARDS=4; fi   # the 4-card proof of concept
@@ -105,7 +108,7 @@ if [ "$V4X" = 1 ]; then
   mkdir -p "$B"
   rm -rf "$ENGINE"
   cp -r "$HERE/engine" "$ENGINE"
-  P4X="ncard4_patch tail_patch rows_tail_patch peer_patch prompt_peer_patch"
+  P4X="ncard4_patch tail_patch rows_tail_patch peer_patch prompt_peer_patch ring_grid_patch"
   if [ "$FF4X" = 64 ]; then P4X="ff64_patch $P4X"; fi   # ff64_patch.py first (KaneQuah)
   (cd "$ENGINE" && for p in $P4X; do python3 "$HERE/engine-4x/$p.py" || exit 1; done) ||
     die "engine-4x/'s patches did not apply to engine/"

@@ -2,9 +2,9 @@
 # UNVERIFIED PROOF OF CONCEPT: nobody has run this on four cards (engine-4x/README.md).
 #
 # peer_patch.py (2026-11-19, the 4-card proof of concept): FNX_PEER on NVIDIA. The window sums and the attention merge of the
-# decode windows are pushed into the other cards' device memory when every pair of cards passes a start probe (cuda_peer.hpp),
+# decode windows are pushed into the other cards' device memory with FNX_PEER=1, when every pair of cards passes a start probe (cuda_peer.hpp),
 # through the push kernels the engine already has for AMD (k_ring_a2a_push, k_att_merge_a2a with device mailboxes); otherwise,
-# or with FNX_PEER=0, the host exchange as in every other build, and one line in the log says which and why. The prompt path is
+# with FNX_PEER=0 or unset, the host exchange as in every other build, and one line in the log says which and why. The prompt path is
 # not changed: its sums and its attention exchange still go through page-locked host memory (docs/POC-4X.md says why).
 # Run in the engine's source folder (the one holding src/); cuda_peer.hpp beside this script goes to src/.
 import shutil
@@ -44,17 +44,17 @@ rep("engine.cu",
     "        return p;\n"
     "    };\n"
     "#else\n"
-    "    // peer_patch.py (engine-4x, NOT RUN on four cards): the same choice on NVIDIA, by hip/peer_policy.hpp's rules. FNX_PEER=0: the\n"
-    "    // host exchange, no probe. Unset or 1: the cards' IOMMU groups read, peer access enabled between every pair and every directed\n"
+    "    // peer_patch.py (engine-4x, NOT RUN on four cards): the same choice on NVIDIA, by hip/peer_policy.hpp's rules. Unset or 0: the\n"
+    "    // host exchange, no probe. FNX_PEER=1: the cards' IOMMU groups read, peer access enabled between every pair and every directed\n"
     "    // pair probed (cuda_peer.hpp); any failure leaves the host exchange for the whole run, with one line saying why. FNX_PEER_PARTS\n"
     "    // as on AMD: 1 the window sums, 2 the attention merge, 3 both (the default). The prompt path keeps the host exchange either way\n"
     "    {\n"
     "        std::vector<int> devs;\n"
     "        for (int c = 0; c < NCARD; ++c) devs.push_back(m.cards[c].dev);\n"
-    "        const PeerDecision pd = peer_decide(std::getenv(\"FNX_PEER\"), PEER_DEFAULT_ON,\n"
+    "        const PeerDecision pd = peer_decide(std::getenv(\"FNX_PEER\"), false,   // an option: off when unset\n"
     "                                            [&](std::string& why) { return cuda_peer_enable_and_probe(devs, why); });\n"
     "        if (!pd.line.empty()) std::fprintf(stderr, \"fnx: %s\\n\", pd.line.c_str());\n"
-    "        else std::fprintf(stderr, \"fnx: FNX_PEER=0: the host exchange, no peer probe\\n\");\n"
+    "        else std::fprintf(stderr, \"fnx: FNX_PEER off: the host exchange, no peer probe\\n\");\n"
     "        peer_on = pd.use;\n"
     "        peer_parts = peer_on ? (int) env_int(\"FNX_PEER_PARTS\", 3) : 0;\n"
     "        if (peer_on && (peer_parts < 1 || peer_parts > 3)) throw std::runtime_error(\"FNX_PEER_PARTS: 1, 2 or 3\");\n"

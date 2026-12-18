@@ -418,16 +418,17 @@ gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cp
 
 Every switch below keeps every bit: the same tokens and logits as with all of them off.
 
-The read's switches, set in both configs (off without them):
+The read's switches. The engine leaves each one **off unless its variable is set**; the two shipped configs set them, so a
+profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % of the 36k read; #64, #68):
 
-| Variable | Configs | What |
-|---|---|---|
-| `Q4E_PF_HCSPLIT=1` | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
-| `Q4E_PF_TSKIP=1` | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
-| `Q4E_PF_GDNSIDE=2` | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
-| `Q4E_SELR=2` | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
-| `Q4E_PF_QSA2=1` | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
-| `Q4E_PF_CHUNK=4096` | one-chat config | the read's chunk; without it 4096 / 3072 / 2048 by the free memory, 2048 with extra slots |
+| Variable | Without it | Both configs | What |
+|---|---|---|---|
+| `Q4E_PF_HCSPLIT=1` | 0 (off) | 1 | the read's hyper-connection mixers: each card over its own half of a chunk's rows (the 36k read +9 %) |
+| `Q4E_PF_TSKIP=1` | 0 (off) | 1 | the read's experts: token groups of a tile that hold no slot leave the products out (+1.5 %) |
+| `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
+| `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
+| `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
 

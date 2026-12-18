@@ -589,9 +589,104 @@ exercises with unit tests, two rounds, temperature 0.2.
 | Strata 0.2.29, MTP | 81.6 | 4.7 | 1,212 | 21/24 |
 | **q4e, `ARCH=sm_61`, MTP 3** | **121.8** | **3.2** | 840 | 20/24 |
 
-Limits: no pictures; prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
+Limits: no pictures (the 24 GB cards below do take them); prompts read slower than llama.cpp (1,150 tokens/s) and Strata (1,212) on the same cards; Titan Xp
 only (a GTX 1080 Ti's 11 GB will most likely not fit); 64k of context (K/V past 6,144 positions in host memory; 128k does not
 fit, the MTP layer's K/V stays on the cards); Pascal stops at driver 580 and CUDA 12.9.
+
+## Tesla P40 (sm_61, 24 GB cards)
+
+`ARCH=sm_61 bash engine-q4e/build.sh` runs q4e on two **Tesla P40 24 GB** — GP102, the Titan Xp's die with twice the
+memory. The build defines `Q4E_TITAN` exactly as for the Titan Xp, and nothing behind `#ifdef Q4E_TITAN` had to change:
+on 24 GB the parts written for 12 GB simply are not needed. Checked on one machine, 15-17 Dec 2026: a Proxmox VM, Xeon
+E5-2697 v4, 8 cores, 192 GiB RAM, one NUMA node, the two cards vfio-passthrough, driver 580.196.11, built in
+`nvidia/cuda:12.6.1-devel-ubuntu24.04` with gcc 13, cards limited to 200 W. Unsloth's UD-Q4_K_XL, the file the main
+profiles use (not ggml-org's GGUF); the engine reports 22,906 MiB usable per card.
+
+- **Nothing is down-quantised.** `Q4E_KEEP_Q6K=1` keeps the Q6_K down experts: 790 MiB more a card than the Titan
+  profile, and 3,131 MiB per card are still free with the four-chat config below.
+- **The read in 4,096-token chunks** instead of 512. `Q4E_PF32_MOE=1`, `Q4E_PF_TSKIP=1`, `Q4E_PF_HCSPLIT=1` and
+  `Q4E_PF_GDNSIDE=2` as in the Titan section; `k_gemm32` is what makes the read fast on GP102. 8,192 is about 1 % more
+  than 4,096.
+- **`Q4E_PF_QSA2=1` pays here too.** It is in the two shipped configs since 17 Dec, but it is not a code default
+  (`q4e_pf.cuh` reads the variable), so a hand-written profile has to name it. Rebuilt against `d1fbd26f` on 17 Dec:
+  a 140,043-token read 125.7 s = 1,115 tok/s against 129.5 s = 1,080 with it off, a 36,710-token read 31.64 s =
+  1,160 tok/s against 32.70 s with the previous binary — about 3 %, the same direction as upstream's −2.0 % at 36k.
+  Decode and every token identical (coding ladder 12/12).
+- **`Q4E_READ_POWER` is a no-op on these cards.** The code leaves a limit that is already at or above the requested
+  watts alone (`q4e_pf_read.cuh`), and ours are capped at 200 W, so there is nothing to raise. Upstream's gain
+  (1,724 -> 2,000 tok/s at 36k on a P100 at 125 W) needs headroom these cards do not have.
+- **No K/V cap.** `Q4E_KV_CACHE`, `Q4E_KV_KEEP_MIB` and `Q4E_KV_KEEP_TIER_MIB` are not set: K/V for all 131,072
+  positions sits on the cards, and the warm load is 21.5 s rather than 118.9 s.
+- **Context is free up to 384k.** 131,072, 262,144 and 393,216 positions measure the same in every probe. 786,432 is
+  where it stops fitting: the log then reads `K/V for 786432 positions: in host memory, a cache of 682708 on the
+  cards`, only 132 MiB per card is left, and RAM goes from ~112 GiB to ~131 GiB. Writing is unchanged (112.9 against
+  113.2), so 768k works — there is just nothing left on the cards for anything else.
+- **Pictures work.** `--vision`, `strata-vision` on the CPU, Unsloth's `mmproj-F16.gguf`: four probes (read text off a
+  picture, count shapes, read a bar chart, read an invoice) answered right, 6.2-9.7 s for a 640x480 image. So the "no
+  pictures" in the Titan limits is the 12 GB build, not the arch — we have no Titan cards to check. The projector has
+  to be the one for this model: a projector from another model answers every picture request with `bad embeddings file
+  (expected strata-vision records of width 2048)`.
+- **P2P is not there, and the engine does not need it.** The cards are passthrough into a VM, so `peer_probe` reports
+  "the cards report no peer access" in 0.1 s on its own and the sums go through pinned host memory. Nothing has to be
+  set. "Two cards that can reach each other (P2P)" in "Build and run" is not a requirement on a machine like this one.
+
+The four-chat server on 2 x 24 GB (Strata 0.2.32-cuda12, `serve.server --engine strata`, the binary built with
+`ARCH=sm_61`: 24,956,040 B, sha256 `036fafe49dab0908873e1e970365b53184677b5af619ec5a9a4bd2c8322f7fdb`, from `d1fbd26f`
+on 17 Dec; the 16 Dec build off `64a73ef` is 24,888,600 B, sha256 `fae139c1a0692fe4265b050e498f5b1212b168a34ceae20f54df8324d0e0aee6`,
+and behaves the same apart from the read rate above). It is statically
+linked against the CUDA runtime — `ldd` shows only libc, libstdc++, libm and libgcc_s — so the container needs the
+driver and nothing else):
+
+```
+Q4E_KEEP_Q6K=1 Q4E_PF=1 Q4E_PF_CHUNK=4096 Q4E_PF_TSKIP=1 Q4E_PF32_MOE=1 Q4E_PF_HCSPLIT=1
+Q4E_PF_GDNSIDE=2 Q4E_SELR=2 Q4E_PF_QSA2=1 Q4E_SLOT_CTX=32768,8192,8192 Q4E_PARK_PROMPT_MAX=131072
+--native Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf --mtp nextn --draft-vocab draft_vocab_sl.bin
+--max-context 393216 --spec 2 --lookup 15 --batch 4 --conversation-cache-mib 16384 --vision
+```
+
+That is `profile/qwen4-35b-q4e-p40-384k.template.json`, in the same template form as the others (`setup.sh` has no
+`--template` option, so the config is written directly):
+
+```
+python3 profile/fill_profile.py --models /data/qwen4-35b/models --model qwen4_35b --engine q4e --mtp nextn \
+  --tokenizer /data/qwen4-35b/prep/tokenizer \
+  --vision-exe /data/qwen4-35b/strata-v0.2.9/build-vision/bin/strata-vision \
+  --template profile/qwen4-35b-q4e-p40-384k.template.json --out /data/qwen4-35b/profile-p40.json
+```
+
+Measured 16 Dec 2026, temperature 0, the engine's own numbers from `q4e.log`. The first column is the Titan run block
+above on these same cards and the same GGUF:
+
+| | 64k, the Titan caps | 128k, retuned | 384k, four slots, `--spec 2` |
+|---|---:|---:|---:|
+| warm load | 118.9 s | 21.5 s | 30.7 s |
+| free a card when serving | 10,523 MiB | 7,143 MiB | 3,131 MiB |
+| K/V | 6,144 positions cached, the rest in host memory | all 131,072 on the cards | all 393,216 on the cards |
+| writing, one chat | 101.1 tok/s (`bench.py --tests fresh`) | 113.2 tok/s (the engine's log line, a 1,500-token answer) | **117.9** tok/s, same measure |
+| writing, four chats at once | - | - | **151.3** tok/s in all four together |
+| reading, a cold 12k prompt | 727 tok/s | 1,133 tok/s | 1,076 tok/s (11.15 s wall) |
+| RAM | ~23 GiB | ~23 GiB | ~49.6 GiB |
+| energy | - | - | 1.19 J/token (idle 108 W, mean 241.5 W while writing) |
+
+Writing does not fall off with depth (900-token answers): 110.4 tok/s at 1,000 positions, 106.5 at 8,000, 108.8 at
+32,000, 104.9 at 131,072, 103.7 at 262,144. `--spec 2` is the better spec here: 117.9 against 113.2 at `--spec 3`
+(133.1 against 138.3 at `--spec 4`, wall-clock). The Titan section uses `--spec 3`, so which spec is best depends on
+the card. `--batch 2` instead of 4 gives 124.0 with four chats and 3,269 MiB free per card.
+
+Coding, `bench/coding/` run exactly as written (reasoning effort low, temperature 0), 16 Dec 2026: **40 of the 45
+functions** (37 of the 41 in English; missed `mediana`, `rotacija`, `tabela`, `slug`, `diff`), **25 of the 26 edits**
+(14 of the 15 English; only `sekunde_en` failed; no `oldString` was ever refused), **16 of the 16 English questions**,
+the four open prompts clean. 41,303 tokens in the two runs, 115.3 and 162.9 tok/s. These are not comparable to
+docs/GUIDE.md's 41/41 and 15/15 — that is `strata-split-2` on P100 cards — but they are the same tasks and the same
+runner, and they are the first `bench/coding` numbers we have seen for q4e.
+
+Two things worth knowing before running one for a week:
+
+- `restart: unless-stopped` brings the server back when the engine dies inside the container (serving again in about a
+  minute), but not after `docker kill`: exit 137 and the container stays down.
+- A prompt longer than `Q4E_PARK_PROMPT_MAX` (32,768 by default) is read again in full on the next turn even when the
+  conversation is parked: `prompt 100882 = 0 reused + 100882 read`, 92 s. At 131,072 the next turn reuses 100,032 of
+  the 100,033 positions and takes 1.23 s.
 
 ## Limits
 

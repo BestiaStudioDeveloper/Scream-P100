@@ -57,7 +57,7 @@ rep("prefill.cu",
     "// into base. Flags [set][0]: the rows are in; [set][1]: the receiver has them (the sender's next use of the set waits for that). Every\n"
     "// card makes the same calls in the same order (seq)\n"
     "void pf_gather(Engine::Pf& p, int g, float* base, int row_floats, int C, cudaStream_t s) {\n"
-    "    static_assert(NCARD == 2, \"pf_gather: two cards\");\n"
+    "    if (NCARD != 2) throw std::runtime_error(\"pf_gather: two cards only\");\n"
     "    const unsigned seq = ++p.gseq;\n"
     "    const int set = (int) (seq & 1u), own = (g + 1) % NCARD, oth = g;\n"
     "    auto r0 = [&](int k) { return k * C / NCARD; };\n"
@@ -108,11 +108,7 @@ rep("prefill.cu",
     "        if (k != g) cud(cuStreamWriteValue32(cs, (CUdeviceptr) (p.gpflags[k] + set * SET + SL + pf_gather_slot(NCARD, g, k)), seq, 0), \"gather read\");\n"
     "}\n")
 
-# ---------------------------------------------------------------- prefill.cu: the latent exchange stays two-card, refused at run time
-rep("prefill.cu",
-    "    static_assert(NCARD == 2, \"pf_lat_swap: two cards\");\n",
-    "    // ncard4_patch.py: two cards only; Model refuses FNX_LATENT on any other count at the load, so this is never reached there\n"
-    "    if constexpr (NCARD != 2) throw std::runtime_error(\"pf_lat_swap: FNX_LAT_SPLIT runs on two cards only\");\n")
+# prefill.cu: pf_lat_swap already refuses any count but two at run time (main, pull request #38): nothing to change here
 
 # ---------------------------------------------------------------- prefill.cu: reset, allocation, links
 rep("prefill.cu",

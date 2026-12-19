@@ -8,7 +8,8 @@
 and since 8 Dec 2026 the engine `setup.sh` sets up for it. It serves **one conversation at a time, or several at once**: up
 to four decode together in one window, each with its own drafts (the model's MTP layer and prompt lookup), and every answer
 is the one that conversation gets alone, bit for bit. For one conversation it writes and edits code faster than
-`strata-split-2`, reads faster, and writes a little slower right after a long read (below).
+`strata-split-2`, reads faster, and writes a little slower right after a long read (below). As a test build it also runs on
+two Quadro P5000 16 GB ([below](#two-quadro-p5000-16-gb)).
 
 It holds no Strata code. Strata's server (v0.2.9, taught Qwen4 by `engine-q35/serve_qwen4.py`) runs it over Strata's engine
 line protocol, so the OpenAI and Anthropic APIs, tool calls, streaming, reasoning efforts and pictures are the same as with
@@ -379,6 +380,72 @@ Removing refusals also removes safeguards: what it writes is the user's responsi
 Checked on two P100 (12 Dec 2026, 16 prompts, greedy 64, `Q4E_PF=0`): with these changes UD-Q4_K_XL gives the same bits as
 before them (32 of 32 files), UD-Q5_K_XL and the abliterated file the same bits as the builds measured above; with MTP 2 each
 gives its undrafted answers (16 of 16). UD-Q5_K_XL's first tokens match llama.cpp's on 16 of 16 prompts (UD-Q4_K_XL: 15).
+
+## Two Quadro P5000 16 GB
+
+> ⚠️ **Test build, a contributor's run**: measured by mdh-technics on two Quadro P5000 16 GB (Pascal GP104, sm_61),
+> 96 GB of RAM. The P100 numbers above are the reference; mdh-technics keeps the P5000s for compatibility testing.
+
+The same sources also build for two **Quadro P5000 16 GB**. The cards have the P100's 16 GB, but 20 SMs in place of 56,
+288 GB/s in place of 732, and **FP16 arithmetic at 1/64 of FP32**. q4e's windows, attention, GDN and elementwise pieces
+are f32 on both cards already (f16 is storage and decode there), so decode and the windows run the P100's kernels
+unchanged. Its prompt path multiplied f16 tiles, which GP104 is the wrong card for; `--p5000` selects sm_61 into
+`build-p5000/` and gives that path f32 products (`k_gemm32`, `engine-q4e/src/q4e_pf.cuh`):
+
+- **f32 weights and products.** Each 32-value weight run is decoded to f32 (Q8_0, Q4_K, Q5_K, Q6_K, and IQ3_S/IQ4_XS
+  through the P100's f16 units, widened exactly), the f16 activations are staged to f32 once a tile, and the sums are f32
+  FMAs. The products are the P100's at rounding level, not bit for bit: the P100 rounds each product and its f16 sums, the
+  f32 path rounds the product and the sums in f32.
+- **Tiles.** A dense block is 128 weight rows by 32 tokens: 43.5 KB of shared memory, two blocks an SM. The experts' tile
+  is 128 rows by 32 slots; `Q4E_PF_MBT=64` keeps its 64 x 64 tile (34.8 KB), and `Q4E_PF_MBT=16` would need 69 KB, so the
+  sm_61 build clamps it to 32 and says so.
+- **Everything else is the P100's.** The graphs, the two-card split and exchange, the chunked reader and the windows are
+  the same kernels and the same bits as the P100 build; the P100 build itself is unchanged.
+
+```bash
+CUDA=/path/to/cuda-12.4 bash engine-q4e/build.sh --p5000    # build-p5000/q4e
+bash setup.sh DATA --model qwen4_35b --engine q4e --p5000   # the 768k profile; pictures on the CPU
+bash run.sh DATA
+```
+
+Pictures are the P100's CPU encoder: `setup.sh` builds `strata-vision` and downloads the projector unless
+`--no-pictures`; on the CPU path the encoder hides the cards before CUDA starts, so the P5000's sm_61 does not matter.
+`--pictures-gpu` (the encoder on a card) is not enabled for `--p5000`. mdh-technics checked the CPU path on 15 Dec 2026:
+a 64 x 64 red square came back as "Red" with the encoder on the CPU.
+
+The build is sm_61 only: it does not run on P100 (sm_60) cards, and the P100 build does not run on P5000s. `CUDA=` needs a
+CUDA 12.x toolkit (12.0 cannot compile q4e's host code with the profiles' compiler; `scripts/toolchain.sh` picks g++-12,
+13 or 14 to match). `profile/fill_profile.py --p5000` keeps the q4e profile's arguments and env: q4e's sm_61 path is chosen
+at compile time, and the main engine's `FNX_P5000_*` switches and `--lookup 3` do not apply here.
+
+A card that drives a display has about 0.9 GB less free. The 768k profile's 20,480-position cache then does not fit beside the
+template's 1500 MiB keep tier, and the engine refuses to start (the cache would fall below the floor its windows need).
+`fill_profile.py --p5000` asks `nvidia-smi` for `display_active` and writes `Q4E_KV_KEEP_TIER_MIB=900` when one does; the
+chunked reader's buffers and one conversation still fit, so `--batch 4` runs one at a time (Strata's server says so). On a
+headless machine the template's 1500 MiB stands and the extra slots fit as the memory allows. mdh-technics's test P5000
+desktop uses card 1 (886 MiB), which is why its server reads 40,111 tokens at 637 tok/s in 2048-token chunks with one
+slot. A profile written before this check needs `"Q4E_KV_KEEP_TIER_MIB": "900"` added to its `env`, or deleting and
+running `setup.sh` again.
+
+`F16=1 bash engine-q4e/build.sh --p5000` builds the P100's f16 prompt kernels and tiles into `build-f16/q4e` instead: on
+GP104 they are much slower, but they are the P100 release's bits, and they are the reference the f32 path is checked
+against on the same cards.
+
+**Numbers.** On mdh-technics's P5000 server: **81 tok/s** on a 400-token fresh answer (the 16-token continuations after
+prompts of 26 to 3,000 tokens ran at 72-84), **696 tok/s** reading 38,862 tokens in 4096-token chunks (55.8 s), and **503**
+with 512-token chunks. The P100 does 145 fresh and 1,497 reading the same 38,862. 4096-token chunks are the fastest
+mdh-technics measured (2048: 643 tok/s), and the `MBT=32` expert tile beats `MBT=64` on this read (696 against 640). The
+f16 comparison build shows why the f32 path is needed: the same 3,000-token prompt takes 85.0 s there, against 4.13 s
+with `k_gemm32`.
+
+**Correctness.** The chunk path against the windows on the same inputs, layer by layer: every dense and expert product
+agrees to `rel` 5e-5-3.5e-4, and the router's top-8 is the same 4,096 of 4,096. End to end on the 9 prompts (26 to 3,000
+tokens): the 26-token prompt (read by the windows in both builds) is bit for bit identical; of the 8 prompts that take the
+chunk path, the first token is the same on 7, and 16 greedy tokens match on 5 (15 on a sixth, 5 on a seventh, 0 on the
+eighth, where the reference's top two logits are 0.005 apart). KL against the f16 path: median 0.0065, max 0.031. Against
+the unchanged window kernels the f32 read is at least as close as the release's own chunk path: median KL 0.0059, max 0.044,
+6 of 9 greedy sequences the same, against 0.010 / 0.10 and 5 of 9 for the f16 chunk path. The windows and decode graphs are
+the P100's kernels and bits.
 
 ## Settings
 

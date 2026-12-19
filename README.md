@@ -14,14 +14,15 @@
 ![API: OpenAI-compatible](https://img.shields.io/badge/API-OpenAI--compatible-412991)
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-support%20the%20work-ff5e5b?logo=kofi&logoColor=white)](https://ko-fi.com/megla123)
 
-[🏁 **Engines at a glance**](#-engines-and-models-at-a-glance) · [🆕 **Qwen4-35B-A3B on q4e**](#-q4e-one-chat-or-several) · [🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
+[🏁 **Engines at a glance**](#-engines-and-models-at-a-glance) · [🆕 **Qwen4-35B-A3B on q4e**](#-q4e-one-chat-or-several) · [🦑 **Inkling 2 engine**](#-inkling-2-mini-an-engine-of-its-own) · [Quick start](#-quick-start) · [Speed](#-speed) · [Models](#-models) · [2× M40 test build](#-test-build-two-tesla-m40-24-gb) · [2× P5000 test build](#-test-build-two-quadro-p5000-16-gb) · [Hy4 test build](#-test-build-tencent-hy4-flash) · [How it works](#-how-it-works) · [Full guide](docs/GUIDE.md)
 
 </div>
 
 ## 🏁 Engines and models at a glance
 
-Every number is from one machine: two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link. The figures are tok/s at
-temperature 0, one request at a time, with the MTP drafter and prompt lookup on. Each row ran the same kinds of test:
+Every number is from one machine, two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link, except the P5000 row: a
+contributor's run by mdh-technics on two Quadro P5000 16 GB. The figures are tok/s at temperature 0, one request at a
+time, with the MTP drafter and prompt lookup on. Each row ran the same kinds of test:
 
 - fresh answers;
 - code edits in a Python and a Markdown file;
@@ -38,6 +39,7 @@ temperature 0, one request at a time, with the MTP drafter and prompt lookup on.
 | | **Edge0-145B** · NVFP4<br>Edge0, Flash-Next with latent experts | 55.0 | 96.6 / 98.9 | 691 | 512k | 96 GB | exact |
 | 🧪 `engine-hy4`, branch [`hy4-test`](#-test-build-tencent-hy4-flash) | Tencent **Hy4 flash** · IQ3_XXS | 27-28 | 28-35 | 337-442 ³ | 64k | 96 GB | |
 | 🧪 `strata-split-2`, branch [`m40-2x`](#-test-build-two-tesla-m40-24-gb) | Flash-Next · IQ3_XXS on **2× Tesla M40 24 GB** | 45.7 | 62.9 / 66.7 | 420 | 256k | 32 GB | |
+| 🧪 **`strata-split-2`**, `--p5000`<br>a contributor's run (mdh-technics) | Flash-Next · IQ3_S on **2× Quadro P5000 16 GB** | 46.9 | 58.9 / 60.9 | 487 | 512k | 96 GB | rounding ⁵ |
 
 The Qwen4-35B-A3B rows ran at 125 W a card, the Flash-Next UD-Q4_K_XL and Inkling rows at 185 W.
 On the same two P100s, llama.cpp writes Qwen4-35B-A3B at 42 tok/s and reads at 554. It does Inkling 2 Mini at 13 and 143.
@@ -54,7 +56,13 @@ on one P100 at 49 tok/s, and 4-6 chats at once write 136-166 tok/s in all. ([doc
 ⁴ `strata-split-2`'s build for Qwen4-35B-A3B at 125 W a card (7 Dec 2026, with the MTP update, one run); it writes 133 right
 after the long read (q4e 129). With its own batching four fresh answers at once wrote 197 tok/s and four edits 227 (6 Dec).
 Its first tokens match llama.cpp's to a median KL of 0.0013. `setup.sh --model qwen4_35b --engine split` sets it up
-([docs/QWEN4-35B.md](docs/QWEN4-35B.md)).
+([docs/QWEN4-35B.md](docs/QWEN4-35B.md)).<br>
+⁵ Measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM. The sm_61 build's expert rows and prompt GEMMs are f32
+where the P100's are f16, so its bits are not the P100 build's. On four prompts run against the same engine with the P100's
+f16 expert kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`), two completions matched byte for byte and two differed
+only in the reasoning's wording with the same final answer; the first 16 tokens matched on all 12 prompts of a wider set.
+Details in
+[docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).
 
 The engines come from four places:
 
@@ -363,6 +371,10 @@ bash run.sh /data/qwen4-35b                                             # four c
 bash run.sh /data/qwen4-35b --config /data/qwen4-35b/profile-one.json   # one chat at a time
 ```
 
+Two Quadro P5000 16 GB build it too (`--p5000`); mdh-technics measured 81 tok/s fresh, 696 tok/s reading 38,862 tokens
+(one conversation at a time when a card drives a display), the P100's answers at rounding level, and pictures with the
+same CPU encoder (`--no-pictures` leaves them out; [build, numbers and rounding](docs/Q4E.md#two-quadro-p5000-16-gb)).
+
 Everything about it: [docs/Q4E.md](docs/Q4E.md).
 
 ## 🧪 Test build: two Tesla M40 24 GB
@@ -376,6 +388,37 @@ f16 arithmetic), on **32 GB of RAM**: ISTA-DASLab's GSQ-RCO IQ3_XXS, 256k contex
 **45.7 tok/s** fresh writing, **62.9 / 66.7** edits (Python / Markdown), **420 tok/s** reading a 38,862-token prompt. Strata's
 layer-split engine did 35.2 tok/s writing and 275 tok/s reading on the same machine. Build with `bash build.sh --m40`, set up
 with `setup.sh DATA --model iq3_xxs`. Only the 24 GB M40 was run.
+
+## 🧪 Test build: two Quadro P5000 16 GB
+
+> ⚠️ **Test build, a contributor's run**: measured by mdh-technics on two Quadro P5000 16 GB (Pascal GP104, sm_61),
+> 96 GB of RAM. The P100 numbers above are the reference; mdh-technics keeps the P5000s for compatibility testing.
+
+The same `strata-split-2` sources also build for two **Quadro P5000 16 GB**: the P100's 16 GB and its integer dot products
+(DP4A is native on sm_61), but 20 SMs in place of 56, 288 GB/s in place of 732, and **FP16 arithmetic at 1/64 of FP32**.
+`--p5000` selects sm_61 into `build-p5000/`; `setup.sh --p5000` writes the IQ3_S profile with `--lookup 3` and
+`FNX_READ_WINDOWS=32`, since on these cards a verify window over four rows costs more per token than it pays. The prompt
+path's experts and decode's expert rows have f32 kernels of their own (`engine/src/p5000_pf_gemm.cuh`,
+`engine/src/p5000_rows.cuh`); the P100's sm_60 kernels and their bits are untouched.
+
+```bash
+CUDA=/path/to/cuda-12.4 bash build.sh --p5000
+bash setup.sh DATA --p5000 --gpu 0,1
+bash run.sh DATA
+```
+
+On mdh-technics's P5000 server (180 W a card, 1733 MHz, the desktop using ~0.4 GiB of card 1): **46.9 tok/s** fresh
+writing, **58.9 / 60.9** on the Python / Markdown edits, **487 tok/s** reading 38,862 tokens and **44.4** writing after
+it, all at exact routing (`FNX_ROUTE_PRIOR=0`). Against the P100's f16 expert kernels (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`)
+the same prompts: two of four completions matched byte for byte, and the other two differed only in the reasoning's wording
+with the same final answer (the first 16 tokens matched on all 12 prompts of a wider set). The cards' 288 GB/s and 20 SMs put
+the long read at about 2.1x the P100's time, and edits and fresh writing at about 1.9x and 1.4x. CUDA 12.x is required
+(13 dropped sm_61), and the build does not mix with P100 (sm_60) or M40 (sm_52). Full measurements, switches and load
+times: [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).
+
+The **q4e** engine also builds for the same two cards (`bash engine-q4e/build.sh --p5000`): 81 tok/s fresh and 696 tok/s
+reading 38,862 tokens, with its f32 prompt path at the P100's answers at rounding level
+([docs/Q4E.md](docs/Q4E.md#two-quadro-p5000-16-gb)).
 
 ## 🦑 Inkling 2 Mini: an engine of its own
 
@@ -409,6 +452,13 @@ in groups while it computes. Exact: **40.2 tok/s** fresh writing, 41.1 on an edi
 functions like two cards, within **8 GB of RAM** (6.9 GiB used). `INK2_LOSSY=1` requantizes the last 4 layers' Q8 experts
 to NVFP4: **48.0 tok/s** within **6 GB** (5.3 GiB used), 43 of 45 functions. No drafter on one card (it did not pay).
 [Details](docs/INKLING2.md#one-p100-ink2_1c-23-nov).
+
+**Quadro P5000 16 GB** (mdh-technics's runs: 6 Dec one card, 9 Dec two, `bash engine-inkling2/build.sh --p5000`, then
+`bash engine-inkling2/run.sh DATA`): the same engine on a Pascal card with the same 16 GB but 288 GB/s and 20 SMs instead of
+732 GB/s and 56, and no fast f16 (sm_61). One card (`INK2_CARDS=1`): exact **30.6 tok/s** fresh writing, 38.2 on the edit,
+**246 tok/s** reading a 53.2k prompt, 22.6 writing after it, with 8.8 GiB of experts in VRAM and 5.9 GiB in RAM;
+`INK2_LOSSY=1` makes that 34.0 / 45.1 / 253 / 24.9 within 4.0 GiB of RAM experts. Two cards (default): the whole model in
+VRAM, 7.36 GiB of experts a card, **53.9 / 81.7 / 490 / 43.0** at the same context. [Details](docs/INKLING2-P5000.md).
 
 [![Inkling 2 Mini: several chats at once on two Tesla P100](docs/inkling2-multi-scream-p100.jpg)](docs/INKLING2.md#several-conversations-at-once-ink2_tpb-ink2_pp-24-nov)
 
@@ -477,9 +527,11 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
 ## 📋 Requirements
 
 - **Linux x86-64.**
-- **Two Tesla P100 16 GB (PCIe)**, ideally each in a **Gen3 x16** slot. The engine is built for exactly two cards of
-  compute capability 6.0 and refuses other cards. P40 and GTX 10x0 (sm_61) are not supported. Two Tesla M40 24 GB: only
-  the [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
+- **Two Tesla P100 16 GB (PCIe)**, ideally each in a **Gen3 x16** slot. The default engine is built for exactly two cards
+  of compute capability 6.0 and refuses other cards. Two Quadro P5000 16 GB (sm_61): the separate
+  [`--p5000` test builds](#-test-build-two-quadro-p5000-16-gb) of `strata-split-2` and `q4e`; other sm_61 cards (P40,
+  GTX 10x0) are not supported.
+  Two Tesla M40 24 GB: only the [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
 - **64 GB of RAM** for Qwen4-35B-A3B. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
   32 GB with UD-Q4_K_XL's 32 GB mode, the Coder's experts exact or the fast profile (lossy), model files on an SSD.

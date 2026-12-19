@@ -20,6 +20,26 @@
 #include <signal.h>
 #include <unistd.h>
 
+// the build's SM (build.sh: -DQ4E_ARCH=61 for Quadro P5000, 60 otherwise). The prompt path's tiles are f32 from sm_61:
+// GP104's FP16 arithmetic runs at 1/64 of its FP32 rate, so the P100's f16 k_gemm is the wrong tool there.
+#ifndef Q4E_ARCH
+#define Q4E_ARCH 60
+#endif
+// a comparison build for the P5000 (-DQ4E_F16=1 on sm_61): the P100's f16 prompt kernels and tiles, slow on GP104 but bit for
+// bit the P100 release's (the reference the f32 path is held to at rounding level). The shipped build leaves it 0.
+#ifndef Q4E_F16
+#define Q4E_F16 0
+#endif
+// 1 on sm_61 unless the comparison build asks for the P100's f16 path: the prompt products and tiles follow it. Titan Xp has
+// its own f32 prompt path (Q4E_TITAN, build.sh ARCH=sm_61): the two are never on together.
+#ifndef Q4E_F32
+#if defined(Q4E_TITAN)
+#define Q4E_F32 0
+#else
+#define Q4E_F32 (Q4E_ARCH >= 61 && !Q4E_F16)
+#endif
+#endif
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>

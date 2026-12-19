@@ -782,6 +782,58 @@ Two things worth knowing before running one for a week:
   conversation is parked: `prompt 100882 = 0 reused + 100882 read`, 92 s. At 131,072 the next turn reuses 100,032 of
   the 100,033 positions and takes 1.23 s.
 
+## Two Tesla M40 24 GB (sm_52)
+
+`ARCH=sm_52 bash engine-q4e/build.sh` builds q4e for two **Tesla M40 24 GB** (Maxwell, 2015). Maxwell has no f16
+arithmetic, so:
+
+- **The prompt is read in f32.** An sm_52 build is always a `Q4E_TITAN` build, as for the Titan Xp, so the prompt's
+  products are f32 (`k_gemm32`). The f16 prompt kernels are compiled but never run.
+- **`__hfma2` comes from `src/q4e_sm52.cuh`.** CUDA 12.x emulates `__hadd2`, `__hmul2` and `__hsub2` on sm_52 but not
+  `__hfma2`. The header adds it the same way: two f32 FMAs, each rounded to f16 once. plutext's report of q4e on two
+  M40s used the same shim (#64).
+- **Answers are the P100's at rounding level, not bit for bit:** the M40 multiplies in f32 where the P100 rounds f16
+  products. Within the M40 build, the MTP drafts, `Q4E_PF_QSA2` and the chunked read keep their bits.
+- **CUDA 12.x is required.** CUDA 13 dropped Maxwell.
+
+Two fixes came from the M40:
+
+- **Parking on Maxwell.** Registered host memory (`Q4E_NUMA=1`) has a different address on an M40 card than on the host.
+  Parking a conversation copied QSA's raw keys from the card's address, and the engine ended at the second conversation.
+  Host code now reaches mapped buffers through their host address. On Pascal the two addresses are the same, and nothing
+  changes there.
+- **`Q4E_TABLES_PIN=1`** page-locks PLE's 10.7 GB table. On a 30 GB server, the model's 36 GB read at load filled the page
+  cache, and the kernel swapped the table out. A 36k read then waited on the swap and took 94-158 s; pinned, it took
+  45.1 s, with the same bits.
+
+`profile/qwen4-35b-q4e-m40-512k.template.json` is the config we ran. It fills like the P40 one above
+(`fill_profile.py ... --template profile/qwen4-35b-q4e-m40-512k.template.json`):
+
+- UD-Q4_K_XL at 512k, three conversations at once (`--batch 3`, slots of 53,248 and 8,192), every K/V row on the cards,
+  `--spec 2`;
+- `Q4E_KEEP_Q6K=1`, without which the Titan build lowers the Q6_K down experts to Q5_K for 12 GB cards;
+- plutext's read switches: `Q4E_PF_CHUNK=8192`, `Q4E_PF_MBT=64`, `Q4E_PF_HCSPLIT=1`, `Q4E_PF_GDNSIDE=2`, `Q4E_SELR=2`;
+- `Q4E_PF_QSA2=1`, which keeps the same bits on the M40;
+- `Q4E_NUMA=1` and `Q4E_TABLES_PIN=1`;
+- for 30 GB of RAM: a 2,000 MiB parking pool a card, checkpoints every 16,384 positions and no conversation cache;
+- no `Q4E_READ_POWER`: the cards stay at their 220 W.
+
+Measured on 17 Dec 2026 on our two-M40 server (Xeon Bronze 3106, 30 GiB RAM, cards at 220 W and 1114 MHz, CUDA 12.4,
+driver 580), through Strata v0.2.9's server:
+
+| Test | Result |
+|---|---:|
+| fresh answer | **89.7 tok/s** (79-98) |
+| edits (Python / Markdown) | 173 / 178 tok/s |
+| reading a 36.4k prompt | **787 tok/s** |
+| writing after it | 79 tok/s |
+
+Other results from the same run:
+
+- Three conversations at once answered correctly, and a picture was described correctly.
+- RAM peaked at 21.9 GB and the cards used 22.1 GB each.
+- While writing, both cards are busy 96-97 % of the time, so the cards limit writing, not the CPU.
+
 ## Limits
 
 - With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes

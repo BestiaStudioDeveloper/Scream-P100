@@ -397,6 +397,11 @@ f16 arithmetic), on **32 GB of RAM**: ISTA-DASLab's GSQ-RCO IQ3_XXS, 256k contex
 layer-split engine did 35.2 tok/s writing and 275 tok/s reading on the same machine. Build with `bash build.sh --m40`, set up
 with `setup.sh DATA --model iq3_xxs`. Only the 24 GB M40 was run.
 
+**q4e** builds for the same cards on `main` (`ARCH=sm_52 bash engine-q4e/build.sh`; the prompt is read in f32). We measured
+Qwen4-35B-A3B UD-Q4_K_XL at 512k with three conversations at once on that server on 17 Dec 2026: **89.7 tok/s** fresh writing,
+**173 / 178** edits, **787 tok/s** reading a 36.4k prompt
+([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52), `profile/qwen4-35b-q4e-m40-512k.template.json`).
+
 ## 🧪 Test build: two Quadro P5000 16 GB
 
 > ⚠️ **Test build, a contributor's run**: measured by mdh-technics on two Quadro P5000 16 GB (Pascal GP104, sm_61),
@@ -550,7 +555,8 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
   (sm_61): `q4e`'s Titan Xp build with a contributor's profile ([docs/Q4E.md](docs/Q4E.md#tesla-p40-sm_61-24-gb-cards));
   a contributor also ran the `--p5000` build of `strata-split-2` on two P40s
   ([#57](https://github.com/Megla123/Scream-P100/pull/57)). Other sm_61 cards (GTX 10x0) are not supported.
-  Two Tesla M40 24 GB: only the [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
+  Two Tesla M40 24 GB (sm_52): `q4e`'s `ARCH=sm_52` build ([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52)), or
+  the split engine's [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
 - **64 GB of RAM** for Qwen4-35B-A3B. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or
   32 GB with UD-Q4_K_XL's 32 GB mode, the Coder's experts exact or the fast profile (lossy), model files on an SSD.

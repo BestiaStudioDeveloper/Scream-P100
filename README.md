@@ -71,6 +71,7 @@ The engines come from four places:
 | **`strata-split-2`** (`engine/`) | A port of [Strata](https://github.com/Niko1221/Strata)'s all-cards split engine (from [sFNX](https://github.com/johnfink8/sfnx)) to the P100, served by Strata v0.2.9's server. One source, two builds: Flash-Next's (`bash build.sh`) and Qwen4-35B-A3B's (`MODEL=q35 bash build.sh`). What is ours and what is Strata's: [docs/PROVENANCE.md](docs/PROVENANCE.md). |
 | **`q4e`** (`engine-q4e/`) | **Not a Strata fork.** We wrote it from scratch for Qwen4-35B-A3B, for one conversation or several at once: its own CUDA engine and kernels, GGUF reader and engine line protocol, served by Strata v0.2.9's server. Qwen4-35B-A3B's default engine since 8 Dec 2026. |
 | **`ink2`** (`engine-inkling2/`) | **Not a Strata fork.** We wrote it from scratch for Inkling 2's looped MoE: its own CUDA engine and kernels, GGUF reader, DSpark drafter path and server. It uses llama.cpp only as a library, for the tokenizer and the picture encoder (mtmd, on the CPU). |
+| **`m5n`** (`engine-m5n/`) | **Not a Strata fork.** We wrote it from scratch for Mistral 5 Nano (NemoChonk-Nano-95B-A7B): every layer on both cards, the MXFP4 experts in page-locked RAM with a VRAM cache, its own kernels, prompt read in chunks, verify windows and the MTP head, served by its own OpenAI-compatible server. The model's math follows llama.cpp's `src/models/nemochonk.cpp`, written from its description. |
 | **`engine-hy4`** (branch `hy4-test`) | Also written from scratch, for Hy4's Engram tables, indexed sparse attention and latent experts, on the split engine's idea. |
 
 **Which one?**
@@ -172,6 +173,13 @@ On `strata-split-2` instead: `MODEL=q35 bash build.sh`, then `setup.sh ... --mod
 ```bash
 bash engine-inkling2/build.sh && bash engine-inkling2/setup.sh /data/inkling2
 bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
+```
+
+🌀 **Mistral 5 Nano** (preview) runs on its own engine and server ([guide](engine-m5n/README.md)); about 52 GB of free RAM:
+
+```bash
+bash engine-m5n/build.sh            # then m5n_tok as in the guide
+bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf --port 8080 -c 131072
 ```
 
 🧠 **Qwen3.8-Flash-Next 125B** (IQ3_S) needs 96 GB of RAM and about 95 GB free. The other files and modes are under
@@ -479,6 +487,15 @@ git clone https://github.com/Megla123/Scream-P100.git && cd Scream-P100
 bash engine-inkling2/build.sh && bash engine-inkling2/setup.sh /data/inkling2
 bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
 ```
+
+## 🌀 Mistral 5 Nano: an engine of its own
+
+Mistral AI's Mistral 5 Nano preview (95.2B parameters, 6.7B active, MXFP4 experts) runs on `m5n` (`engine-m5n/`), written
+from scratch for two P100: every layer on both cards, the 48 GB of experts in page-locked RAM with 40-46 % of them cached in
+VRAM. Its output matches llama.cpp within float error (prompt logits KL 0.0001-0.0016). On its own prompts at 125 W (not the
+shared tests above): **57-61 tok/s** writing one token at a time, a 4,198-token prompt read in chunks at **530 tok/s** (582 with
+185 W while reading). Verify windows and the MTP head are exact but do not pay off on these cards yet, so they are off by
+default. Pictures are not supported yet. [Guide](engine-m5n/README.md).
 
 ## 🧪 Test build: Tencent Hy4 flash
 

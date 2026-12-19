@@ -179,6 +179,10 @@ Building by hand, preparing the files and every option are in the [full guide](d
 
 ## 📊 Speed
 
+The [engines table](#-engines-and-models-at-a-glance) has every model at a glance. This section has Flash-Next's and
+Edge0's modes on `strata-split-2` in detail, then Inkling 2 Mini against llama.cpp; q4e's numbers are under
+[q4e](#-q4e-one-chat-or-several), the other cards' under [Other cards](#-other-cards-p40-p5000-m40).
+
 > **Every number here is from one machine: two Tesla P100 16 GB, each on its own PCIe 3.0 x16 link (11.9 GB/s from
 > RAM to each card), one card on each CPU** (see "Our machine" below). Most experts live in RAM and stream over these
 > links, so with x8 slots or PCIe Gen2 expect clearly slower reading and somewhat slower writing

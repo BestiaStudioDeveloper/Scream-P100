@@ -529,8 +529,10 @@ The build-by-build story, with the gain of each step, is in [docs/HISTORY.md](do
 - **Linux x86-64.**
 - **Two Tesla P100 16 GB (PCIe)**, ideally each in a **Gen3 x16** slot. The default engine is built for exactly two cards
   of compute capability 6.0 and refuses other cards. Two Quadro P5000 16 GB (sm_61): the separate
-  [`--p5000` test builds](#-test-build-two-quadro-p5000-16-gb) of `strata-split-2` and `q4e`; other sm_61 cards (P40,
-  GTX 10x0) are not supported.
+  [`--p5000` test builds](#-test-build-two-quadro-p5000-16-gb) of `strata-split-2` and `q4e`. Two Tesla P40 24 GB
+  (sm_61): `q4e`'s Titan Xp build with a contributor's profile ([docs/Q4E.md](docs/Q4E.md#tesla-p40-sm_61-24-gb-cards));
+  a contributor also ran the `--p5000` build of `strata-split-2` on two P40s
+  ([#57](https://github.com/Megla123/Scream-P100/pull/57)). Other sm_61 cards (GTX 10x0) are not supported.
   Two Tesla M40 24 GB: only the [test build](#-test-build-two-tesla-m40-24-gb) on branch `m40-2x`.
 - **Above 4G Decoding** on in the BIOS, so each card gets its 16 GiB BAR1. The engine refuses a card without one.
 - **64 GB of RAM** for Qwen4-35B-A3B. For Flash-Next, **96 GB of RAM**, or 64 GB with the IQ3_S 64 GB mode or the exact UD-Q4_K_XL's 64 GB mode (model files on an SSD), or

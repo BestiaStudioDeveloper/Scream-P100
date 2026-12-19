@@ -7,7 +7,7 @@
 #   PF_JOB=64 bash build.sh                         # the default until 17 Nov 2026: prompt-path jobs of 64 rows
 #   MODEL=q35 bash build.sh                         # Qwen4-35B-A3B's engine (build-q35/split/strata-split-2)
 #   bash build.sh --32g                             # the low-RAM engine (32 GB and 64 GB modes), build-32g/split/strata-split-2
-#   bash build.sh --p5000                           # two Quadro P5000 (sm_61), build-p5000/split/strata-split-2
+#   bash build.sh --p5000                           # two Quadro P5000 (sm_61), build-p5000/split/strata-split-2 (MODEL=q35: build-q35-p5000/)
 #
 # --32g: a fresh copy of engine/ in build-32g/engine-32g with engine-32g/'s patches applied (FNX_SSD_EXPERTS: the experts the
 # cards do not hold come from the model's files through a RAM tier; the fast UD-Q4_K_XL's 32 GB mode and the exact
@@ -49,7 +49,7 @@ MODEL=${MODEL:-fnx}
 case $MODEL in fnx|q35) ;; *) echo "build.sh: MODEL=$MODEL: fnx (Qwen3.8-Flash-Next) or q35 (Qwen4-35B-A3B)" >&2; exit 1;; esac
 ARCH=60
 [ "$P5000" = 1 ] && ARCH=61
-if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
+if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$P5000" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-p5000}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 JOBS=${JOBS:-8}
 PF_JOB=${PF_JOB:-96}
 GG=${GG:-$HERE/third_party/llama.cpp}

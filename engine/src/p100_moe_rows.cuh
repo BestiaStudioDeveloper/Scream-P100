@@ -834,6 +834,8 @@ inline int rows_g1() {
     return v;
 }
 
+#include "p100_moe_rows_k2560.cuh"
+
 template <int TY>
 void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
     if (std::getenv("FNX_ROWS_W_LOG")) {   // which launches take FNX_ROWS_W (once a type and size)
@@ -853,6 +855,9 @@ void rows_launch(const RowArgs& a, int T, int njobs_cap, cudaStream_t s) {
             else rows_w_launch<TY, 16>(a, T, njobs_cap, s);
             return;
         }
+    }
+    if constexpr (TY == 12 || TY == 13) {   // FNX_ROWS_K2560, in the order of the lanes the launch below would take
+        if (rows_k2560_on() && rows_k25_launch<TY>(a, T, rows_g1() ? rows_g1() : kRowG<TY>, njobs_cap, s)) return;
     }
     if constexpr (TY == 13 || TY == 46) {   // FNX_ROWS_W, down
         // not with FNX_CPU_TAKE1=3: the CPU's staged rows ride in k_moe_rows' grid (tk_n), which these kernels do not have

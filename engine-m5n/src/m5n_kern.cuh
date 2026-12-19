@@ -382,6 +382,101 @@ __global__ void k_topk_flags(const float* __restrict__ score, int n, int k, uint
         __syncthreads();
     }
 }
+// ------------------------------------------------------------------ 19 Dec night: k_topk_flags's flags with many blocks (the same set:
+// the k largest keys, ties at the threshold to the earlier positions). A radix select over the order-preserving key in 3 digits
+// (bits 31..21, 20..10, 9..0): each digit's histogram over the keys that match the prefix so far (global atomics), then one block
+// picks the digit; then the flags, and (only when the ties at the threshold outnumber the quota) one block ranks the ties as
+// k_topk_flags does. TopkSt is zeroed before each use.
+struct TopkSt {
+    unsigned hist[3][2048];
+    unsigned pre;      // the threshold's bits found so far
+    int krem;          // how many keys >= the current prefix are still to take
+    unsigned ties;     // keys equal to the threshold
+};
+__device__ __forceinline__ int tk_shift(int j) { return j == 0 ? 21 : j == 1 ? 10 : 0; }
+__device__ __forceinline__ unsigned tk_bins(int j) { return j == 2 ? 1024u : 2048u; }
+__global__ void __launch_bounds__(256) k_topk_hist(const float* __restrict__ score, int n, TopkSt* __restrict__ st, int j) {
+    __shared__ unsigned h[2048];
+    const unsigned nb = tk_bins(j);
+    for (unsigned i = threadIdx.x; i < nb; i += blockDim.x) h[i] = 0;
+    __syncthreads();
+    const int s = tk_shift(j);
+    const unsigned hi = j == 0 ? 0u : (0xffffffffu << (s + (j == 1 ? 11 : 10))), pre = st->pre;
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
+        const unsigned key = fkey(score[p]);
+        if ((key & hi) == pre) atomicAdd(&h[(key >> s) & (nb - 1)], 1u);
+    }
+    __syncthreads();
+    for (unsigned i = threadIdx.x; i < nb; i += blockDim.x)
+        if (h[i]) atomicAdd(&st->hist[j][i], h[i]);
+}
+// one block of 1024: the digit j of the threshold (j == 0 starts from k)
+__global__ void __launch_bounds__(1024) k_topk_sel(TopkSt* __restrict__ st, int k, int j) {
+    __shared__ unsigned wsum[32];
+    const unsigned nb = tk_bins(j);
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    const int krem = j == 0 ? k : st->krem;
+    // bins from the top: thread t takes bins nb-1-2t and nb-2-2t (2048 bins) or nb-1-t (1024)
+    const int per = (int) nb / 1024;
+    unsigned c[2] = {0u, 0u};
+    for (int i = 0; i < per; ++i) c[i] = st->hist[j][nb - 1 - (unsigned) (per * t + i)];
+    unsigned mine = c[0] + c[1];
+    unsigned incl = mine;   // inclusive scan over threads in order (the top bins first)
+    for (int o = 1; o < 32; o <<= 1) {
+        const unsigned v = __shfl_up_sync(0xffffffffu, incl, o);
+        if (lane >= o) incl += v;
+    }
+    if (lane == 31) wsum[w] = incl;
+    __syncthreads();
+    unsigned before = 0;
+    for (int i = 0; i < w; ++i) before += wsum[i];
+    const unsigned excl = before + incl - mine;   // keys in the bins above this thread's
+    unsigned run = excl;
+    for (int i = 0; i < per; ++i) {
+        if (run < (unsigned) krem && run + c[i] >= (unsigned) krem) {   // the k-th largest falls in this bin
+            const unsigned d = nb - 1 - (unsigned) (per * t + i);
+            st->pre |= d << tk_shift(j);
+            st->krem = krem - (int) run;
+            if (j == 2) st->ties = c[i];
+        }
+        run += c[i];
+    }
+}
+__global__ void __launch_bounds__(256) k_topk_flag2(const float* __restrict__ score, int n, const TopkSt* __restrict__ st,
+                                                    uint8_t* __restrict__ flag) {
+    const unsigned T = st->pre;
+    const bool all_ties = st->ties <= (unsigned) st->krem;
+    for (int p = blockIdx.x * blockDim.x + threadIdx.x; p < n; p += gridDim.x * blockDim.x) {
+        const unsigned key = fkey(score[p]);
+        flag[p] = key > T || (key == T && all_ties);
+    }
+}
+// (rare) more ties at the threshold than the quota: the first krem of them by position, as k_topk_flags's loop
+__global__ void k_topk_ties(const float* __restrict__ score, int n, const TopkSt* __restrict__ st, uint8_t* __restrict__ flag) {
+    if (st->ties <= (unsigned) st->krem) return;
+    const unsigned T = st->pre;
+    int quota = st->krem;
+    __shared__ int wcnt[32];
+    for (int base = 0; base < n; base += blockDim.x) {
+        const int p = base + threadIdx.x;
+        const unsigned key = p < n ? fkey(score[p]) : 0u;
+        const int tie = p < n && key == T;
+        const unsigned m = __ballot_sync(0xffffffffu, tie);
+        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+        if (lane == 0) wcnt[w] = __popc(m);
+        __syncthreads();
+        int before = 0, total = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (i < w) before += wcnt[i];
+            total += wcnt[i];
+        }
+        const int rank = before + __popc(m & ((1u << lane) - 1u));
+        if (tie) flag[p] = rank < quota;
+        quota -= total;
+        __syncthreads();
+    }
+}
+
 // the attention over the flagged positions only (flag == nullptr: all of them)
 __global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, const __half* __restrict__ K, const __half* __restrict__ V,
                                                 int n, const uint8_t* __restrict__ flag, float* __restrict__ sc, int ctx, float scale,
@@ -422,6 +517,128 @@ __global__ void __launch_bounds__(256) k_attn_f(const float* __restrict__ q, con
     for (int p = 0; p < n; ++p) {
         const float e = s[p];
         if (e != 0.f) acc = fmaf(e, __half2float(V[(size_t) p * HD + t]), acc);
+    }
+    out[h * HD + t] = acc / sum;
+}
+
+// ------------------------------------------------------------------ 19 Dec night: k_attn_f's bits in two kernels. k_attn_sc: a warp a key
+// for all QHC query heads (the key's row read once), AKB keys a block, each block's largest score a head into pmax[h][block];
+// k_attn_v: a block a head, its max over pmax (exact in any order), the exp and their sum as k_attn_f (thread t: p = t, t + 256,
+// ..., then block_sum), then the weighted sum of V in ascending positions over the nonzero weights only (k_attn_f skipped the
+// zeros: the same chain), their positions listed first and V loaded a batch ahead
+constexpr int AKB = 64;
+__global__ void __launch_bounds__(256) k_attn_sc(const float* __restrict__ q, const __half* __restrict__ K, int n,
+                                                 const uint8_t* __restrict__ flag, float* __restrict__ sc, int ctx, float scale,
+                                                 float* __restrict__ pmax) {
+    __shared__ float qs[QHC][HD];
+    __shared__ float wm[8][QHC];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    for (int i = t; i < QHC * HD; i += 256) qs[i / HD][i % HD] = q[i];
+    __syncthreads();
+    float mx[QHC];
+#pragma unroll
+    for (int h = 0; h < QHC; ++h) mx[h] = -INFINITY;
+    for (int kk = w; kk < AKB; kk += 8) {
+        const int p = blockIdx.x * AKB + kk;
+        if (p >= n) break;
+        if (flag && !flag[p]) {
+            if (lane < QHC) sc[(size_t) lane * ctx + p] = -INFINITY;
+            continue;
+        }
+        const __half* k = K + (size_t) p * HD;
+        float kv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) {
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d = fmaf(qs[h][lane + 32 * j], kv[j], d);
+            d = warp_sum(d) * scale;
+            if (lane == 0) sc[(size_t) h * ctx + p] = d;
+            mx[h] = fmaxf(mx[h], d);
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) wm[w][h] = mx[h];
+    __syncthreads();
+    if (t < QHC) {
+        float m = wm[0][t];
+        for (int i = 1; i < 8; ++i) m = fmaxf(m, wm[i][t]);
+        pmax[(size_t) t * gridDim.x + blockIdx.x] = m;
+    }
+}
+__global__ void __launch_bounds__(256) k_attn_v(const __half* __restrict__ V, int n, float* __restrict__ sc, int ctx,
+                                                const float* __restrict__ pmax, int nb, float* __restrict__ out) {
+    __shared__ float red[32];
+    __shared__ int lp[ITOP];
+    __shared__ float le[ITOP];
+    __shared__ int wcnt[8];
+    __shared__ int base_s;
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < nb; i += 256) mx = fmaxf(mx, pmax[(size_t) h * nb + i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[w] = mx;
+    if (t == 0) base_s = 0;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    float* s = sc + (size_t) h * ctx;
+    float sum = 0.f;
+    for (int p = t; p < n; p += 256) {
+        const float e = s[p] == -INFINITY ? 0.f : expf(s[p] - mx);
+        s[p] = e;
+        sum += e;
+    }
+    sum = block_sum(sum, red);
+    for (int p0 = 0; p0 < n; p0 += 256) {   // the nonzero weights in ascending positions (a thread reads back its own p)
+        const int p = p0 + t;
+        const float e = p < n ? s[p] : 0.f;
+        const unsigned bal = __ballot_sync(0xffffffffu, e != 0.f);
+        if (lane == 0) wcnt[w] = __popc(bal);
+        __syncthreads();
+        int off = base_s;
+        for (int i = 0; i < w; ++i) off += wcnt[i];
+        off += __popc(bal & ((1u << lane) - 1u));
+        if (e != 0.f && off < ITOP) lp[off] = p, le[off] = e;
+        __syncthreads();
+        if (t == 0) {
+            int tot = base_s;
+            for (int i = 0; i < 8; ++i) tot += wcnt[i];
+            base_s = tot;
+        }
+        __syncthreads();
+    }
+    const int L = base_s;
+    float acc = 0.f;
+    if (L <= ITOP) {
+        constexpr int U = 16;
+        const __half* vt = V + t;
+        float cur[U], nxt[U];
+        int i = 0;
+        if (L >= U)
+#pragma unroll
+            for (int u = 0; u < U; ++u) cur[u] = __half2float(vt[(size_t) lp[u] * HD]);
+        for (; i + U <= L; i += U) {
+            const bool more = i + 2 * U <= L;
+            if (more)
+#pragma unroll
+                for (int u = 0; u < U; ++u) nxt[u] = __half2float(vt[(size_t) lp[i + U + u] * HD]);
+#pragma unroll
+            for (int u = 0; u < U; ++u) acc = fmaf(le[i + u], cur[u], acc);
+            if (more)
+#pragma unroll
+                for (int u = 0; u < U; ++u) cur[u] = nxt[u];
+        }
+        for (; i < L; ++i) acc = fmaf(le[i], __half2float(vt[(size_t) lp[i] * HD]), acc);
+    } else {   // (more than ITOP nonzero weights cannot happen; k_attn_f's loop all the same)
+        for (int p = 0; p < n; ++p) {
+            const float e = s[p];
+            if (e != 0.f) acc = fmaf(e, __half2float(V[(size_t) p * HD + t]), acc);
+        }
     }
     out[h * HD + t] = acc / sum;
 }
@@ -476,7 +693,8 @@ __global__ void k_router(const float* __restrict__ logit, const float* __restric
 
 // ------------------------------------------------------------------ the experts (MXFP4 halves in VRAM slots)
 struct ExpSet {
-    const uint8_t* p[TK];   // each pick's half (slot)
+    const uint8_t* p[TK];                  // each pick's half (slot)
+    unsigned long long km = 0x9876543210ull;   // grid row y -> pick (km >> 4y) & 15 (k_exp_up2 / k_exp_down2; all picks in order by default)
 };
 // pick k's pointer without indexing the kernel parameter by a register (that copies all 10 to each thread's stack: 80 B a thread,
 // 18 Dec: the expert kernels ran at ~68 GB/s)
@@ -710,7 +928,7 @@ __device__ __forceinline__ void load_x32(float (&x)[32], const float* __restrict
 // up: grid (FEC / (8 RPW), TK) x 256; a warp the rows [RPW w, RPW w + RPW) of pick blockIdx.y; lanes 0..23 a block each
 template <int DEC, int RPW>
 __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restrict__ lat, float* __restrict__ h) {
-    const int k = blockIdx.y, lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
     const bool on = lane < UPB;
     const int b = on ? lane : 0;
     const uint8_t* base = pick(P, k);
@@ -738,7 +956,7 @@ __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restri
 // down: grid (LAT / (8 RPW), TK) x 256; lane l the blocks l and l + 32 (64 values of x in registers)
 template <int DEC, int RPW>
 __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
-    const int k = blockIdx.y, lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
     const uint8_t* base = pick(P, k) + UP_QS + UP_SC;
     float xa[32], xb[32];
     load_x32<DEC>(xa, h + (size_t) k * FEC + 32 * lane);
@@ -930,6 +1148,48 @@ __global__ void k_argmax(const float* __restrict__ l, int n, int base, float* __
         out[0] = v;
         out[1] = __int_as_float(base + idx);
     }
+}
+// k_argmax in two steps (19 Dec night; the same result: the largest value, the lowest index among equal ones): AMB blocks of
+// 256 a slice each, then one warp over their AMB answers
+constexpr int AMB = 64;
+__global__ void __launch_bounds__(256) k_argmax_p(const float* __restrict__ l, int n, float* __restrict__ part) {
+    __shared__ float bv[8];
+    __shared__ int bi[8];
+    const int per = (n + AMB - 1) / AMB, i0 = blockIdx.x * per, i1 = min(n, i0 + per);
+    float v = -INFINITY;
+    int idx = i0;
+    for (int i = i0 + (int) threadIdx.x; i < i1; i += blockDim.x)
+        if (l[i] > v) v = l[i], idx = i;
+    for (int o = 16; o; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
+    }
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    if (lane == 0) bv[w] = v, bi[w] = idx;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        for (int i = 1; i < (int) (blockDim.x >> 5); ++i)
+            if (bv[i] > v || (bv[i] == v && bi[i] < idx)) v = bv[i], idx = bi[i];
+        part[2 * blockIdx.x] = v;
+        part[2 * blockIdx.x + 1] = __int_as_float(idx);
+    }
+}
+__global__ void k_argmax_f(const float* __restrict__ part, int base, float* __restrict__ out) {
+    const int lane = threadIdx.x;
+    float v = part[2 * lane];
+    int idx = __float_as_int(part[2 * lane + 1]);
+    for (int j = lane + 32; j < AMB; j += 32) {
+        const float v2 = part[2 * j];
+        const int i2 = __float_as_int(part[2 * j + 1]);
+        if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
+    }
+    for (int o = 16; o; o >>= 1) {
+        const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+        const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
+    }
+    if (lane == 0) out[0] = v, out[1] = __int_as_float(base + idx);
 }
 
 }  // namespace m5n

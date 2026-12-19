@@ -7,4 +7,6 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 # `sudo -n nvidia-smi -pl`; M5N_READ_POWER= turns it off); M5N_CHUNK=0: one token at a time
 export M5N_CHUNK="${M5N_CHUNK:-2048}"
 export M5N_READ_POWER="${M5N_READ_POWER-185:2048}"
+# the server writes one token at a time: no MTP head (~265 MB more VRAM for the expert cache)
+export M5N_MTP="${M5N_MTP:-0}"
 exec "${PY:-python3}" "$D/serve/m5n_server.py" "$@" --engine "${M5N_BIN:-$D/m5n}" --tok "${M5N_TOK:-$D/serve/m5n_tok}"

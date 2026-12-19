@@ -10,8 +10,8 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | | |
 |---|---|
 | Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
-| Writing | **57–61 tok/s** one token at a time (code), 47–57 through the server |
-| Reading | prompts in chunks of 2,048: a 4,198-token prompt at **530 tok/s** (582 with 185 W while reading); a conversation's next turn reads only its new tokens |
+| Writing | **57–65 tok/s** one token at a time (code); after a 4,198-token prompt 47–53, after a 33,577-token one 39–43; ~50 through the server |
+| Reading | prompts in chunks of 2,048: a 4,198-token prompt at **665 tok/s**, a 33,577-token one at **~600 tok/s**; a conversation's next turn reads only its new tokens |
 | Context | 128k tested (K/V: 10 KB a position on each card) |
 | Not yet | pictures (the mmproj), MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
 
@@ -23,13 +23,17 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
   otherwise): both cards add card 0's + card 1's, so both hold the same bits.
 - **Experts that do not fit.** 48 GB of experts: each card keeps its half of every expert in page-locked RAM on its own NUMA node
   and 40–46 % of them in VRAM slots under one LRU (both cards take the same decisions from the same picks). The router reads the
-  block's input before the mixer (the model's shortcut), so a missing half is on its way while the mixer runs.
+  block's input before the mixer (the model's shortcut), so a missing half is on its way while the mixer runs; the router, the
+  latent down projection and the routed experts run on a second stream beside the mixer, the resident halves at once.
+- **Attention at depth.** The scores of all 8 query heads of a key in one warp over many blocks, the V sum only over the indexer's
+  2,048 positions in order, and the indexer's top-2,048 by a multi-block radix select past 8k: the same bits as one block a
+  head, and writing after 33k tokens twice as fast (21 -> 43 tok/s).
 - **MXFP4 without a table.** A nibble goes straight to f32 bits (magnitude into exponent/mantissa, the sign to bit 31) against x
   scaled by 2^100, so every product is exact and every sum is the table version's times a power of two: the same bits, no
   conversion instruction. All sums are f32 in a fixed order (a warp a row, then one shuffle tree).
 - **Prompts in chunks.** Dense matrices through cuBLAS SGEMM (BF16 widened to f32), the experts as an MXFP4 GEMM layer by layer
-  with the halves not in VRAM copied over PCIe, GDP's recurrence and attention token by token in the one-token path's
-  arithmetic. The same KL against llama.cpp as reading one token at a time; the last chunk leaves its experts in the VRAM slots.
+  (32 sums a thread) with the halves not in VRAM copied over PCIe, GDP's recurrence and attention token by token in the
+  one-token path's arithmetic (2 query heads a block share each K/V row; the indexer reads each key row once for 8 queries). The same KL against llama.cpp as reading one token at a time; the last chunk leaves its experts in the VRAM slots.
 - **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
   logits). The MTP head (`blk.40`) drafts for them exactly (the written tokens never change), but on these two cards a window
   costs ~2.3 tokens' time and the drafts are accepted 58 % of the time on code and far less on prose, so it is off by default.
@@ -86,10 +90,12 @@ and top-1 on all four prompts (`d_long` with `LAST=64`).
 |---|---|---|
 | `M5N_CHUNK` | 0 (test program), 2048 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
 | `M5N_READ_POWER` | off (test program), `185:2048` (`run_server.sh`) | the cards' power limit while a long prompt is read (`sudo -n nvidia-smi -pl`) |
-| `M5N_PF_GEMM` | 1 | the chunk's experts as a GEMM; 0: the one-token path's bits |
+| `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
+| `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
+| `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT`, `M5N_IDX2` | 1, 1, 1, 2, 1 | the faster attention and indexer top-k when writing, the chunk's GDP steps, attention (2 query heads a block) and indexer scores; 0 (or 1 for `M5N_ATTNT`): the first kernels. All of them keep the bits |
 | `M5N_XCHG=host` | P2P | the exchange through mapped host memory |
 | `M5N_SNAPS`, `M5N_SNAP_EVERY` | 12, 4096 | snapshots of the recurrent states for prefix reuse |
-| `M5N_MTP=0` | head loaded | skip the MTP head (saves ~265 MB VRAM and 1.7 GB RAM) |
+| `M5N_MTP=0` | head loaded (`run_server.sh`: 0) | skip the MTP head (saves ~265 MB VRAM for expert slots, and 1.7 GB RAM) |
 | `M5N_EFFORT`, `M5N_TEMP`, `M5N_TOP_P` | high, 0.7, 0.95 | the server's defaults when a request sets none |
 | `M5N_WIN`, `M5N_DRAFTS`, `M5N_MTP_K`, `M5N_SWEEP`, `M5N_OLD` | – | the test program: verify windows, known drafts, MTP drafts, several runs, phase 1 kernels |
 

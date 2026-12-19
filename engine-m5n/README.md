@@ -13,7 +13,8 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | Writing | **57–65 tok/s** one token at a time (code); after a 4,198-token prompt 47–53, after a 33,577-token one 39–43; ~50 through the server |
 | Reading | prompts in chunks of 2,048: a 4,198-token prompt at **665 tok/s**, a 33,577-token one at **~600 tok/s**; a conversation's next turn reads only its new tokens |
 | Context | 128k tested (K/V: 10 KB a position on each card) |
-| Not yet | pictures (the mmproj), MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
+| Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
+| Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
 
 ## How it works
 
@@ -42,13 +43,20 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
   front of it: the GGUF's own Jinja chat template, llama.cpp's tokenizer as a resident process (`serve/m5n_tok.cpp`),
   `[THINK]` as `reasoning_content`, `[TOOL_CALLS]name[ARGS]{...}` as tool calls, and llama-server's `/health`, `/props`,
   `/slots`, `/tokenize`, `/apply-template`.
+- **Pictures** (`--mmproj`). `data:` URL pictures in the messages go to `serve/m5n_vis`, llama.cpp's mtmd with the model's
+  Pixtral-style encoder on the CPU (the cards hold the model): a picture becomes its encoder rows (each row of patches, then an
+  `[IMG_BREAK]` row) and `[IMG_END]`. The server puts a run of `[IMG]` tokens in its place and sends the rows with q4e's GENI
+  request; the engine reads a picture cell's row as that position's input vector. Each picture is encoded once (cached by its
+  hash, and `img_keys` let a later turn's prefix match it). `--vis-max-tokens` (1024) scales big pictures down, since the CPU
+  encode takes about 60 ms a row.
 
 ## Requirements
 
 - Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB.
 - The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59.9 GB; MXFP4 experts, BF16 dense) from
-  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on Hugging Face, under the Mistral 5 Ecosystem Open-Weight License.
+  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on Hugging Face, under the Mistral 5 Ecosystem Open-Weight License. For
+  pictures also `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (1.83 GB, the same repository).
 - For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
   llama.cpp's `gguf-py`, `jinja2` and `numpy`.
 
@@ -59,6 +67,8 @@ bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; w
 L=/path/to/llama.cpp
 g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/serve/m5n_tok engine-m5n/serve/m5n_tok.cpp \
     -L$L/build/bin -lllama -Wl,-rpath,$L/build/bin
+g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -I$L/tools/mtmd -o engine-m5n/serve/m5n_vis engine-m5n/serve/m5n_vis.cpp \
+    -L$L/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin   # pictures (a CPU build of llama.cpp is enough)
 g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump engine-m5n/ref/ref_dump.cpp \
     -L$L/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin
 ```
@@ -68,7 +78,9 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 ```bash
 # an OpenAI-compatible server on :8080 (loads in ~2 minutes)
 PY=python3 bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
-    --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 131072
+    --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 131072 \
+    --mmproj /data/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf      # (optional: pictures)
+python3 engine-m5n/serve/test_picture.py 8080 picture.jpg               # a picture, then the next turn
 # the test program: token ids (int32) in, greedy tokens out
 engine-m5n/m5n --model NANO.gguf --tokens prompt.bin --gen 64 [--dump DIR] [--ctx 8192]
 ```
@@ -93,6 +105,8 @@ and top-1 on all four prompts (`d_long` with `LAST=64`).
 | `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
 | `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
 | `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT`, `M5N_IDX2` | 1, 1, 1, 2, 1 | the faster attention and indexer top-k when writing, the chunk's GDP steps, attention (2 query heads a block) and indexer scores; 0 (or 1 for `M5N_ATTNT`): the first kernels. All of them keep the bits |
+| `M5N_MV3`, `M5N_ROUTER2` | 1, 1 | writing: matrix x vector with x through L1 (+2.9 %), the router's top-10 merged by one warp (the same picks); 0: the first kernels |
+| `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |
 | `M5N_XCHG=host` | P2P | the exchange through mapped host memory |
 | `M5N_SNAPS`, `M5N_SNAP_EVERY` | 12, 4096 | snapshots of the recurrent states for prefix reuse |
 | `M5N_MTP=0` | head loaded (`run_server.sh`: 0) | skip the MTP head (saves ~265 MB VRAM for expert slots, and 1.7 GB RAM) |
@@ -103,5 +117,5 @@ and top-1 on all four prompts (`d_long` with `LAST=64`).
 
 `src/m5n.cu` (loader, both cards, the token / chunk / window paths, serving), `src/m5n_kern.cuh` (one-token kernels),
 `src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_power.hpp` (read power, from
-`engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, tests), `tools/`
+`engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture encoder `m5n_vis.cpp`, tests), `tools/`
 (reference, comparison, sweeps), `bench/mb_gemm.cu` (cuBLAS FP32 / FP16 on a chunk's biggest GEMM).

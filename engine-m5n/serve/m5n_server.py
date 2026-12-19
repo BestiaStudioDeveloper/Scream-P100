@@ -19,14 +19,17 @@ client (our node and bridge) asks: /health (loaded: false while the engine loads
   xhigh / max -> max; none given: M5N_EFFORT (high, the template's own default).
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: M5N_TEMP (0.7) and M5N_TOP_P (0.95).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
-- Pictures: not yet (an image part becomes a short note in the text). SIGTERM stops the engine and the tokenizer too.
+- Pictures (--mmproj, 20 Dec): data: URLs; m5n_vis encodes them on the CPU (cached by hash), the engine reads them by GENI
+  (--vision). SIGTERM stops the engine and the tokenizer too.
 """
 import argparse
+import base64
 import codecs
 import ctypes
 import json
 import os
 import queue
+import re
 import select
 import signal
 import socket
@@ -35,6 +38,8 @@ import sys
 import threading
 import time
 import uuid
+import hashlib
+import tempfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ap = argparse.ArgumentParser()
@@ -45,6 +50,11 @@ ap.add_argument("--model", required=True)
 ap.add_argument("-c", "--ctx", type=int, default=131072)
 ap.add_argument("--engine", required=True, help="engine-m5n's m5n")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
+ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
+ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")
+ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("M5N_VIS_THREADS", "14")))
+ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("M5N_VIS_MAX_TOKENS", "1024")),
+                help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 60 ms a row)")
 ap.add_argument("--no-webui", action="store_true")
 A, _unknown = ap.parse_known_args()
 
@@ -107,7 +117,7 @@ def _part_text(p):
     if ty in ("text", "input_text", "output_text"):
         return {"type": "text", "text": p.get("text") or ""}
     if ty in ("image_url", "image", "input_image"):
-        return {"type": "text", "text": "[image: this model does not read images yet]"}
+        return {"type": "text", "text": "[image: this server was started without --mmproj]"}
     if ty == "thinking":
         return {"type": "thinking", "thinking": p.get("thinking") or ""}
     return {"type": "text", "text": p.get("text") or json.dumps(p, ensure_ascii=False)}
@@ -196,6 +206,116 @@ class Tok:
 
 TOK = Tok()
 
+
+# ------------------------------------------------------------------ pictures (--mmproj; 20 Dec): m5n_vis kept up, the engine's GENI
+IMG_PAD = 10                      # [IMG]: the engine's image_pad; a picture is a run of them (the engine gives them their rows)
+IMG_RE = re.compile("(\\d+)")   # a picture's place in the rendered prompt (private-use characters around its index)
+
+
+def _img_source(p):
+    v = p.get("image_url", p.get("image", p.get("url")))
+    if isinstance(v, dict):
+        v = v.get("url", v.get("data"))
+    if not isinstance(v, str) or not v:
+        raise ValueError("an image part without a url")
+    if v.startswith("data:"):
+        head, _, b64 = v.partition(",")
+        if ";base64" not in head:
+            raise ValueError("an image data: URL that is not base64")
+        return base64.b64decode(b64)
+    raise ValueError("images are taken as data: URLs only")
+
+
+def take_images(messages):
+    """The messages with each picture replaced by a text marker (its index), and the pictures' bytes in that order."""
+    pics, out = [], []
+    for m in messages or []:
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            parts = []
+            for p in m["content"]:
+                if isinstance(p, dict) and p.get("type") in ("image_url", "image", "input_image"):
+                    pics.append(_img_source(p))
+                    parts.append({"type": "text", "text": f"{len(pics) - 1}"})
+                else:
+                    parts.append(p)
+            m = dict(m, content=parts)
+        out.append(m)
+    return out, pics
+
+
+class Vis:
+    """m5n_vis (the picture encoder on the CPU), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
+    sends the same picture again: no second encode)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.p = None
+        self.dir = tempfile.mkdtemp(prefix="m5n-vis-", dir="/dev/shm" if os.path.isdir("/dev/shm") else None)
+        self.cache = {}   # sha -> (path, n, post ids); insertion order = age
+        self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")
+
+    def encode(self, data):
+        sha = hashlib.sha256(data).hexdigest()
+        with self.lock:
+            if sha in self.cache:
+                self.cache[sha] = self.cache.pop(sha)
+                return sha, self.cache[sha]
+            if self.p is None or self.p.poll() is not None:
+                self.p = subprocess.Popen([self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),
+                                           "--max-tokens", str(A.vis_max_tokens)],
+                                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=dict(os.environ, CUDA_VISIBLE_DEVICES=""))
+                if not self.p.stdout.readline().startswith(b"ready"):
+                    raise RuntimeError("m5n_vis did not start")
+            pic = os.path.join(self.dir, sha + ".img")
+            rows = os.path.join(self.dir, sha + ".sve")
+            with open(pic, "wb") as f:
+                f.write(data)
+            self.p.stdin.write(f"{rows}\t{pic}\n".encode())
+            self.p.stdin.flush()
+            ans = self.p.stdout.readline().decode("utf-8", "replace").split()
+            os.unlink(pic)
+            if not ans or ans[0] != "ok":
+                raise RuntimeError("m5n_vis: " + " ".join(ans[1:12]))
+            ent = (rows, int(ans[1]), [int(x) for x in ans[3:]])
+            print(f"m5n_server: a picture, {ent[1]} rows in {ans[2]} ms", file=sys.stderr, flush=True)
+            self.cache[sha] = ent
+            while len(self.cache) > 32:
+                old = next(iter(self.cache))
+                try:
+                    os.unlink(self.cache.pop(old)[0])
+                except OSError:
+                    pass
+            return sha, ent
+
+
+VIS = None
+
+
+def prompt_ids(text, pics):
+    """The rendered prompt's token ids; with pictures also the embeddings file for GENI (their records in prompt order) and
+    their keys (img_keys: a hash of each picture's bytes, so a later turn's prefix matches without its rows)."""
+    if not pics:
+        return TOK.ids(text, True), None, None
+    if VIS is None:
+        raise ValueError("this server was started without --mmproj: no pictures")
+    pieces = IMG_RE.split(text)
+    ids, files, keys = [], [], []
+    for j, piece in enumerate(pieces):
+        if j % 2 == 0:
+            if piece or j == 0:
+                ids += TOK.ids(piece, j == 0)
+        else:
+            sha, (rows, n, post) = VIS.encode(pics[int(piece)])
+            ids += [IMG_PAD] * n + post
+            files.append(rows)
+            keys.append(sha[:16])
+    emb = tempfile.NamedTemporaryFile(prefix="geni-", suffix=".sve", dir=VIS.dir, delete=False)
+    with emb:
+        for f in files:
+            with open(f, "rb") as g:
+                emb.write(g.read())
+    return ids, emb.name, keys
+
 # ------------------------------------------------------------------ the engine (q4e's line protocol)
 STATE = {"ready": False, "busy": False, "n_total": 0, "n_cache": 0, "n_done": 0, "n_decoded": 0, "requests": 0, "t_start": 0.0,
          "info": ""}
@@ -205,7 +325,7 @@ LOCK = threading.Lock()
 
 class Engine:
     def __init__(self):
-        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)]
+        cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
         self.q = queue.Queue()
@@ -239,8 +359,8 @@ class Engine:
 ENGINE = None
 
 
-def gen_line(ids, mx, body):
-    kv = []
+def gen_line(ids, mx, body, emb=None, keys=None):
+    kv = [f"img_keys={','.join(keys)}"] if emb else []
 
     def num(key, name, conv=float):
         v = body.get(key)
@@ -263,6 +383,8 @@ def gen_line(ids, mx, body):
     num("presence_penalty", "penalty_present")
     num("repeat_last_n", "penalty_last_n", int)
     num("seed", "seed", int)
+    if emb:
+        return f"GENI {mx} {' '.join(kv)} {emb} {','.join(map(str, ids))}".replace("  ", " ")
     return f"GEN {mx} {' '.join(kv)} {','.join(map(str, ids))}".replace("  ", " ")
 
 
@@ -441,7 +563,7 @@ class H(BaseHTTPRequestHandler):
         if path == "/props":
             return self._send(200, {"default_generation_settings": {"n_ctx": A.ctx, "params": {"temperature": TEMP_DEFAULT}},
                                     "total_slots": 1, "model_path": A.model, "model_alias": A.alias, "chat_template": TEMPLATE,
-                                    "build_info": "m5n", "modalities": {"vision": False, "audio": False}})
+                                    "build_info": "m5n", "modalities": {"vision": bool(A.mmproj), "audio": False}})
         if path == "/slots":
             st = STATE
             reading = st["busy"] and not st["n_decoded"]
@@ -486,9 +608,12 @@ class H(BaseHTTPRequestHandler):
             return self._send(503, {"error": {"message": "Loading model", "code": 503}})
         try:
             tools = body.get("tools") if body.get("tool_choice") != "none" else None
-            ids = TOK.ids(render(body.get("messages") or [], tools, effort_of(body)), True)
+            msgs, pics = take_images(body.get("messages") or [])
+            ids, emb, keys = prompt_ids(render(msgs, tools, effort_of(body)), pics)
         except jinja2.exceptions.TemplateError as ex:
             return self._send(400, {"error": {"message": f"chat template: {ex}"}})
+        except ValueError as ex:
+            return self._send(400, {"error": {"message": str(ex)}})
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         t_tok = time.time() - t0
@@ -524,7 +649,7 @@ class H(BaseHTTPRequestHandler):
                 acquired = LOCK.acquire(timeout=1)
             STATE.update(busy=True, n_total=len(ids), n_cache=0, n_done=0, n_decoded=0, t_start=time.time())
             STATE["requests"] += 1
-            ENGINE.send(gen_line(ids, mx, body))
+            ENGINE.send(gen_line(ids, mx, body, emb, keys))
             pp = Parts()
             think, content, calls = [], [], []
             out = []
@@ -633,6 +758,11 @@ class H(BaseHTTPRequestHandler):
             if acquired:
                 STATE.update(busy=False)
                 LOCK.release()
+            if emb:
+                try:
+                    os.unlink(emb)
+                except OSError:
+                    pass
 
 
 def _stop(*_):
@@ -649,6 +779,8 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _stop)
     signal.signal(signal.SIGINT, _stop)
     ENGINE = Engine()
+    if A.mmproj:
+        VIS = Vis()
     threading.Thread(target=lambda: TOK.ids("", False), daemon=True).start()   # the tokenizer up before the first request
     srv = ThreadingHTTPServer((A.host, A.port), H)
     srv.daemon_threads = True

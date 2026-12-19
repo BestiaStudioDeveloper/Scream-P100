@@ -505,7 +505,8 @@ from scratch for two P100: every layer on both cards, the 48 GB of experts in pa
 VRAM. Its output matches llama.cpp within float error (prompt logits KL 0.0001-0.0016). On its own prompts at 125 W (not the
 shared tests above): **57-65 tok/s** writing one token at a time (39-43 after a 33,577-token prompt), a 4,198-token prompt read
 in chunks at **665 tok/s** and a 33,577-token one at **~600 tok/s**. Verify windows and the MTP head are exact but do not pay off on these cards yet, so they are off by
-default. Pictures are not supported yet. [Guide](engine-m5n/README.md).
+default. Pictures work with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (~24 s for a 644×504 picture, then
+read like text; a later turn reuses it). [Guide](engine-m5n/README.md).
 
 ## 🧪 Test build: Tencent Hy4 flash
 

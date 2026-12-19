@@ -598,10 +598,21 @@ struct Engine {
     // phase 2: RPW rows a warp (the same bits); rows >= mv_big: 4, >= mv_mid: 2, else 1 (M5N_MV=old: k_mv_bf16)
     int mv_big = 32768, mv_mid = 4096;
     bool mv_old = false;
+    int mv3 = 1;   // M5N_MV3=0: k_mv2; 1: k_mv3 (x through L1, unrolled 4; k_mv2's bits)
+    int router2 = 1;   // M5N_ROUTER2=0: k_mv_bf16x4 + k_router (router2: x through L1, a warp merge instead of 10 block rounds; the same picks)
     void mv2(Card& K, const Mat16& m, const float* x, float* y, int act = 0, int acc = 0, cudaStream_t s = nullptr) {
         if (mv_old) return mv(K, m, x, y, act, acc);
         const size_t sh = (size_t) m.cols * 4;
         if (!s) s = K.st;
+        if (mv3) {   // x through L1, the loop unrolled 4 deep (the same bits)
+            if (m.rows >= mv_big)
+                k_mv3<4, 4><<<(m.rows + 31) / 32, 256, 0, s>>>(m.d, m.cols, m.rows, x, y, act, acc);
+            else if (m.rows >= mv_mid)
+                k_mv3<2, 4><<<(m.rows + 15) / 16, 256, 0, s>>>(m.d, m.cols, m.rows, x, y, act, acc);
+            else
+                k_mv3<1, 4><<<(m.rows + 7) / 8, 256, 0, s>>>(m.d, m.cols, m.rows, x, y, act, acc);
+            return;
+        }
         if (m.rows >= mv_big)
             k_mv2<4><<<(m.rows + 31) / 32, 256, sh, s>>>(m.d, m.cols, m.rows, x, y, act, acc);
         else if (m.rows >= mv_mid)
@@ -702,8 +713,13 @@ struct Engine {
                     CK(cudaEventRecord(K.evx, K.st));
                     CK(cudaStreamWaitEvent(K.xst, K.evx, 0));
                 }
-                router_mv(K, b, s);
-                k_router<<<1, NE, 0, s>>>(K.rl, b.rbias, M.wscale, K.sel, K.wsel, K.hsel);
+                if (router2 && b.router16.d) {   // (k_router's picks and weights, k_mv_bf16x4's sums)
+                    k_mv_bf16x4b<<<NE / 8, 256, 0, s>>>(b.router16.d, N, NE, K.xr, K.rl);
+                    k_router2<<<1, NE, 0, s>>>(K.rl, b.rbias, M.wscale, K.sel, K.wsel, K.hsel);
+                } else {
+                    router_mv(K, b, s);
+                    k_router<<<1, NE, 0, s>>>(K.rl, b.rbias, M.wscale, K.sel, K.wsel, K.hsel);
+                }
                 CK(cudaEventRecord(K.evsel, s));
                 mv2(K, b.ldown, K.xr, K.lat, 0, 0, s);
             }
@@ -1208,16 +1224,30 @@ struct Engine {
             CK(cudaStreamSynchronize(K.st));
         }
     }
-    void set_chunk_emb(const int* toks, int T) {
-        for (int t = 0; t < T; ++t) {
-            const uint16_t* r = M.emb + (size_t) toks[t] * N;
-            float* d = hembT + (size_t) t * N;
-            for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
+    // 20 Dec: pictures (the serving side's GENI). A token id at or above IMAGE_TOK is a picture's cell: its input vector is the
+    // encoder's row for that position (m5n_vis: Pixtral-style rows, [IMG_BREAK] rows included), not a row of the token table
+    std::vector<q4e::Image> imgs;
+    // token tok at conversation position pos as the f32 input vector d
+    void emb_row(int tok, int pos, float* d) const {
+        if (tok >= q4e::IMAGE_TOK) {
+            for (const q4e::Image& im : imgs)
+                if (pos >= im.cell && pos < im.cell + im.n) {
+                    if (!im.rows) break;
+                    std::memcpy(d, im.rows + (size_t) (pos - im.cell) * N, (size_t) N * 4);
+                    return;
+                }
+            throw std::runtime_error("m5n: picture cell at " + std::to_string(pos) + " without its row");
         }
+        if (tok < 0 || tok >= VOCAB) throw std::runtime_error("m5n: token " + std::to_string(tok) + " outside the vocabulary");
+        const uint16_t* r = M.emb + (size_t) tok * N;
+        for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
+    }
+    void set_chunk_emb(const int* toks, int p0, int T) {
+        for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
     }
     // both cards read toks[0 .. T) at positions p0 ..; the next greedy token after the last (head) or -1
     int run_chunk(const int* toks, int p0, int T, bool head) {
-        set_chunk_emb(toks, T);
+        set_chunk_emb(toks, p0, T);
         std::thread t1([&]() {
             bind_node(1);
             chunk(1, p0, T, head);
@@ -1544,10 +1574,7 @@ struct Engine {
     }
     int mtp_last = 0;   // the fold's last row (where its draft hidden is) for the first mtp_more step
 
-    void set_emb(int tok) {
-        const uint16_t* r = M.emb + (size_t) tok * N;
-        for (int i = 0; i < N; ++i) hemb[i] = bf2f_host(r[i]);
-    }
+    void set_emb(int tok, int pos = -1) { emb_row(tok, pos, hemb); }
 };
 
 }  // namespace m5n
@@ -1728,6 +1755,8 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
+    if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
+    if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_BAL")) g_bal = atoi(v);
     if (const char* v = env("M5N_RPW_UP")) E.rpw_up = atoi(v);
@@ -1765,11 +1794,15 @@ struct M5nServe : q4e::ServeEngine {
     int max_window() const override { return 1; }
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=mistral5-nano engine_build=m5n"; }
+    // pictures (GENI): a run of [IMG] tokens a picture in the server's ids, the rows m5n_vis made (the model's width)
+    int image_pad() const override { return 10; }
+    int image_width() const override { return N; }
+    void set_images(const std::vector<q4e::Image>& images) override { E.imgs = images; }
 
     // the token at the next position on both cards; the greedy next token (head) or -1
     int step(int tok, bool head) {
         const int pos = (int) toks.size();
-        E.set_emb(tok);
+        E.set_emb(tok, pos);
         std::thread t1([&]() {
             bind_node(1);
             E.token2(1, pos, head);
@@ -1994,10 +2027,12 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
+    if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
+    if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_GDP2")) E.gdp2 = atoi(v);
     const int bal0 = g_bal;
-    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2};
+    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, mv3, router2; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.mv3, E.router2};
     for (size_t rep = 0; rep < sweep.size(); ++rep) {
         if (rep > 0) {   // a fresh conversation: the recurrent states to zero (K/V are written again position by position)
             for (int c = 0; c < NC; ++c) {
@@ -2015,7 +2050,7 @@ int main(int argc, char** argv) {
         if (!cfg.empty()) {
             old = false;
             E.dec = E0.dec, E.rpw_up = E0.rpw_up, E.rpw_dn = E0.rpw_dn, E.mv_old = E0.mv_old, E.mv_big = E0.mv_big, E.mv_mid = E0.mv_mid;
-            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, g_bal = bal0;
+            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.mv3 = E0.mv3, E.router2 = E0.router2, g_bal = bal0;
             std::string kv;
             for (char ch : cfg + ",")
                 if (ch == ',') {
@@ -2035,6 +2070,8 @@ int main(int argc, char** argv) {
                     else if (k == "tk") E.topk2 = atoi(v.c_str());
                     else if (k == "aT") E.attnT = atoi(v.c_str());
                     else if (k == "ix") E.idx2 = atoi(v.c_str());
+                    else if (k == "m3") E.mv3 = atoi(v.c_str());
+                    else if (k == "rt") E.router2 = atoi(v.c_str());
                     else if (k == "pd") E.pf_dn = atoi(v.c_str()) == 6 ? 6 : 4;
                     else if (k == "mv") {
                         if (v == "old") E.mv_old = true;

@@ -851,6 +851,49 @@ __global__ void __launch_bounds__(256) k_mv2(const uint16_t* __restrict__ W, int
         }
     }
 }
+// 20 Dec (night): k_mv2's sums (a lane's chunks in order, 8 products a chunk, the same shuffle tree: the same bits) with x read
+// through L1 instead of staged in shared memory (no staging and barrier before the first weight load) and the chunk loop
+// unrolled UNR deep (more weight loads in flight for short rows)
+template <int RPW, int UNR>
+__global__ void __launch_bounds__(256) k_mv3(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
+                                             float* __restrict__ y, int act, int acc) {
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    if (r0 >= nrows) return;
+    const int nc8 = ncols >> 3;
+    const uint4* w = (const uint4*) (W + (size_t) r0 * ncols);
+    const float4* x4 = (const float4*) x;
+    float s[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) s[r] = 0.f;
+#pragma unroll UNR
+    for (int c = lane; c < nc8; c += 32) {
+        const float4 xa = __ldg(x4 + 2 * c), xb = __ldg(x4 + 2 * c + 1);
+        uint4 q[RPW];
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) q[r] = r0 + r < nrows ? __ldg(w + (size_t) r * nc8 + c) : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            float t = s[r];
+            t = fmaf(__uint_as_float(q[r].x << 16), xa.x, t);
+            t = fmaf(__uint_as_float(q[r].x & 0xffff0000u), xa.y, t);
+            t = fmaf(__uint_as_float(q[r].y << 16), xa.z, t);
+            t = fmaf(__uint_as_float(q[r].y & 0xffff0000u), xa.w, t);
+            t = fmaf(__uint_as_float(q[r].z << 16), xb.x, t);
+            t = fmaf(__uint_as_float(q[r].z & 0xffff0000u), xb.y, t);
+            t = fmaf(__uint_as_float(q[r].w << 16), xb.z, t);
+            t = fmaf(__uint_as_float(q[r].w & 0xffff0000u), xb.w, t);
+            s[r] = t;
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = warp_sum(s[r]);
+        if (lane == 0 && r0 + r < nrows) {
+            if (act == 1) v = relu2c(v);
+            y[r0 + r] = acc ? y[r0 + r] + v : v;
+        }
+    }
+}
 // the router's F32 rows stored as BF16 when every value is a BF16 (checked at load): k_mv_f32's order (a lane's chunks of 4), the same bits
 __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
                                                    float* __restrict__ y) {
@@ -865,6 +908,92 @@ __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ 
     for (int c = lane; c < (ncols >> 2); c += 32) {
         const uint2 q = __ldg(w + c);
         const float4 xx = ((const float4*) xs)[c];
+        s = fmaf(__uint_as_float(q.x << 16), xx.x, s);
+        s = fmaf(__uint_as_float(q.x & 0xffff0000u), xx.y, s);
+        s = fmaf(__uint_as_float(q.y << 16), xx.z, s);
+        s = fmaf(__uint_as_float(q.y & 0xffff0000u), xx.w, s);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
+// 20 Dec (night): k_router's picks, order and weights without its 10 block-wide rounds: each warp its own 10 best in order (the
+// same comparison: the larger value, then the lower index), then warp 0 merges the 16 x 10 candidates in 10 rounds. The global 10
+// best are among the warps' 10 best, so the picks and their order are k_router's; the weights' tail is its code.
+__global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel) {
+    constexpr int NW = NE / 32, NC = NW * TK, PL = (NC + 31) / 32;
+    __shared__ float cv[NC];
+    __shared__ int ci[NC];
+    __shared__ int pick[TK];
+    __shared__ float pw[TK];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mine = sigm(logit[t]) + bias[t];
+    for (int k = 0; k < TK; ++k) {
+        float v = mine;
+        int idx = t;
+        for (int o = 16; o; o >>= 1) {
+            const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+            const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
+        }
+        if (lane == 0) cv[w * TK + k] = v, ci[w * TK + k] = idx;
+        if (t == idx) mine = -INFINITY;
+    }
+    __syncthreads();
+    if (w == 0) {
+        float a[PL];
+        int ai[PL];
+#pragma unroll
+        for (int j = 0; j < PL; ++j) {
+            const int c = lane + 32 * j;
+            a[j] = c < NC ? cv[c] : -INFINITY;
+            ai[j] = c < NC ? ci[c] : 0x7fffffff;
+        }
+        for (int k = 0; k < TK; ++k) {
+            float v = a[0];
+            int idx = ai[0];
+#pragma unroll
+            for (int j = 1; j < PL; ++j)
+                if (a[j] > v || (a[j] == v && ai[j] < idx)) v = a[j], idx = ai[j];
+            for (int o = 16; o; o >>= 1) {
+                const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
+                const int i2 = __shfl_xor_sync(0xffffffffu, idx, o);
+                if (v2 > v || (v2 == v && i2 < idx)) v = v2, idx = i2;
+            }
+#pragma unroll
+            for (int j = 0; j < PL; ++j)
+                if (ai[j] == idx) a[j] = -INFINITY, ai[j] = 0x7fffffff;
+            if (lane == 0) pick[k] = idx;
+        }
+    }
+    __syncthreads();
+    if (t < TK) pw[t] = sigm(logit[pick[t]]);
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.f;
+        for (int k = 0; k < TK; ++k) s += pw[k];
+        s = fmaxf(s, 6.103515625e-5f);
+        for (int k = 0; k < TK; ++k) {
+            sel[k] = pick[k];
+            wsel[k] = pw[k] / s * scale;
+            hsel[k] = pick[k];
+        }
+        __threadfence_system();
+    }
+}
+// k_mv_bf16x4's sums (the same bits) with x through L1 and the loop unrolled 8 deep
+__global__ void __launch_bounds__(256) k_mv_bf16x4b(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
+                                                    float* __restrict__ y) {
+    const int lane = threadIdx.x & 31, row = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (row >= nrows) return;
+    const uint2* w = (const uint2*) (W + (size_t) row * ncols);
+    const float4* x4 = (const float4*) x;
+    float s = 0.f;
+#pragma unroll 8
+    for (int c = lane; c < (ncols >> 2); c += 32) {
+        const uint2 q = __ldg(w + c);
+        const float4 xx = __ldg(x4 + c);
         s = fmaf(__uint_as_float(q.x << 16), xx.x, s);
         s = fmaf(__uint_as_float(q.x & 0xffff0000u), xx.y, s);
         s = fmaf(__uint_as_float(q.y << 16), xx.z, s);

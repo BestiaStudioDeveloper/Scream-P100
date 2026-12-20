@@ -70,6 +70,9 @@ TEMP_DEFAULT = float(os.environ.get("M5N_TEMP", "0.7"))
 TOP_P_DEFAULT = float(os.environ.get("M5N_TOP_P", "0.95"))
 KEEPALIVE_SECONDS = 15
 QUEUE_SECONDS = 3600
+# The engine (src/q4e_serve.cpp) refuses a GEN unless prompt + max_new + 8 fit the context: the server keeps the same
+# 8 positions free, so a shortened answer is never refused, and a prompt with no room left gets a 400 (#74).
+ENGINE_SPARE = 8
 
 r = gguf.GGUFReader(A.model)
 f = r.fields["tokenizer.ggml.tokens"]
@@ -617,14 +620,15 @@ class H(BaseHTTPRequestHandler):
         except Exception as ex:
             return self._send(500, {"error": {"message": str(ex)}})
         t_tok = time.time() - t0
-        if len(ids) >= A.ctx - 1:
+        room = A.ctx - len(ids) - 1 - ENGINE_SPARE
+        if room < 1:
             return self._send(400, {"error": {"message": f"prompt of {len(ids)} tokens exceeds the context of {A.ctx}",
                                               "type": "exceed_context_size_error"}})
         try:
             mx = int(body.get("max_tokens") or body.get("max_completion_tokens") or 0)
         except (TypeError, ValueError):
             return self._send(400, {"error": {"message": "invalid max_tokens"}})
-        mx = max(1, min(mx or A.ctx, A.ctx - len(ids) - 1))
+        mx = max(1, min(mx or A.ctx, room))
         cid, created = "chatcmpl-" + uuid.uuid4().hex[:24], int(t0)
         stream = ChatStream(self, cid, created) if body.get("stream") else None
 

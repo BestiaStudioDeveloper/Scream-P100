@@ -101,7 +101,7 @@ and top-1 on all four prompts (`d_long` with `LAST=64`).
 | Variable | Default | What it does |
 |---|---|---|
 | `M5N_CHUNK` | 0 (test program), 2048 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
-| `M5N_READ_POWER` | off (test program), `185:2048` (`run_server.sh`) | the cards' power limit while a long prompt is read (`sudo -n nvidia-smi -pl`) |
+| `M5N_READ_POWER` | off (the engine and `run_server.sh` leave the power limits as you set them) | opt-in, e.g. `185:2048`: the cards' power limit while a long prompt is read (`sudo -n nvidia-smi -pl`) |
 | `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
 | `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
 | `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT`, `M5N_IDX2` | 1, 1, 1, 2, 1 | the faster attention and indexer top-k when writing, the chunk's GDP steps, attention (2 query heads a block) and indexer scores; 0 (or 1 for `M5N_ATTNT`): the first kernels. All of them keep the bits |

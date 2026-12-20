@@ -104,6 +104,29 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **20 Dec 2026:** 🔆 **Muse Glimmer 1.5 on `mg`, an engine of its own** (`engine-mg/`), two days after Meta released the model.
+  - **Correct from the first run.** The engine follows llama.cpp's `muse-glimmer` graph: KL 0.0009 / 0.003 on two short prompts
+    and 0.0013 on the last 64 of 3,635 tokens, past the 2048-token window.
+  - **Writing, 12.8 -> 47 tok/s at 125 W, in three rounds:**
+    1. A mat-vec with x padded in shared memory, joined matrices and the RMS norm inside the exchange. Unpacking the Q4_K scales
+       from the bytes of a register uint4 had put that uint4 on the stack (~20 %).
+    2. A dot that turns a nibble into 128 + q with one byte_perm, and tiles tuned in the engine itself rather than in the
+       microbenchmark: 33.9 -> 42.5 tok/s, the same tokens.
+    3. f16 products: a nibble pair masked out of a qs word is already a half2 of subnormals: 42.7 -> 47 tok/s. KL and the
+       written tokens stay those of the f32 dots.
+  - **Reading, 10.5 -> 345 tok/s at 125 W (399 with the opt-in `MG_READ_POWER=185`):**
+    - q4e's f16 GEMM, with a 128 x 128 tile;
+    - the exchange on copy engines, overlapped with the product in four parts;
+    - a FlashAttention-style f16 kernel: 228 -> 285 tok/s at 32.7k.
+  - **The GEMM is at cuBLAS HGEMM's speed** on this card (`tools/gemmbench.cu`), so reading is at the hardware's limit for a dense
+    30B.
+  - **Context and serving:** a K/V ring on the 39 window layers fits the full 1M context on the cards. Its OpenAI-compatible server
+    reads only what a turn adds.
+  - **Tried and left off:**
+    - CUDA graphs: the same bits, no gain;
+    - a shared-memory swizzle: slower;
+    - paired f16 folds: +1.5 %, not the same bits;
+    - sending the partials from the producing kernel: slower.
 - **20 Dec 2026:** 🌀 **Mistral 5 Nano reads pictures** with the model's mmproj (1.83 GB, Q8_0): `serve/m5n_vis` runs llama.cpp's
   mtmd on the CPU (the cards hold the model), a 644×504 picture is 431 rows in ~24 s on 14 cores, and the engine reads them
   through q4e's GENI request; a later turn reuses the picture. Writing is **66-70 tok/s** on code with the host CPU at its full

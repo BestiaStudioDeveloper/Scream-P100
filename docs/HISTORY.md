@@ -104,6 +104,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **20 Dec 2026:** 🌀 **Mistral 5 Nano reads pictures** with the model's mmproj (1.83 GB, Q8_0): `serve/m5n_vis` runs llama.cpp's
+  mtmd on the CPU (the cards hold the model), a 644×504 picture is 431 rows in ~24 s on 14 cores, and the engine reads them
+  through q4e's GENI request; a later turn reuses the picture. Writing is **66-70 tok/s** on code with the host CPU at its full
+  clock: on a powersave governor the host threads' cores sat at 0.8 GHz (58.95 against 67.36 tok/s, the same tokens), so
+  `tools/cpu_clock_while_busy.py` raises the clock while the cards work. A matrix x vector kernel with x through L1 gave +2.9 %.
+  Tried with the same bits and left off: expert prefetch (half the misses, no faster), the expert cache decided on the card
+  (slower), CUDA graphs (+1.4 % on code only).
 - **19 Dec 2026:** 🌀 **Mistral 5 Nano on `m5n`, an engine of its own** (`engine-m5n/`). Mistral AI's 95.2B MoE preview
   (6.7B active, MXFP4 experts) on the two P100, written from scratch: every layer on both cards, 48 GB of experts in page-locked
   RAM with 40-46 % of them cached in VRAM, prompts read in chunks, its own OpenAI-compatible server. On its own prompts at

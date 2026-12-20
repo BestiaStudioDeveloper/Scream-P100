@@ -876,15 +876,16 @@ __global__ void __launch_bounds__(256) k_moe_gemm(PfExp E, const PfTile* __restr
 // registers while this step computes. A warp whose 8 picks all lie past the tile's end only loads and waits, so a tile of n picks
 // costs about ceil(n / 8) / 4 of a full one in arithmetic.
 constexpr int G2M = 32, G2N = 256, G2K = 16;
-template <bool UP>
-__global__ void __launch_bounds__(256, 3) k_moe_gemm2(PfExp E, const PfTile* __restrict__ tiles, int t0, const float* __restrict__ xin,
+// (20 Dec: BN = 256 rows and 256 threads, or 128 and 128: twice the blocks for DOWN's 768 rows, the same sums)
+template <bool UP, int BN = G2N>
+__global__ void __launch_bounds__(BN, BN == 256 ? 3 : 6) k_moe_gemm2(PfExp E, const PfTile* __restrict__ tiles, int t0, const float* __restrict__ xin,
                                                       const float* __restrict__ wsel, float* __restrict__ out) {
     constexpr int K = UP ? LAT : FEC, NB = K / 32, NS = 2 * NB, NOUT = UP ? FEC : LAT;
     __shared__ __align__(16) float xs[G2K][G2M + 4];
-    __shared__ __align__(16) float ws[G2K][G2N + 4];
+    __shared__ __align__(16) float ws[G2K][BN + 4];
     __shared__ float lut[16];
     const PfTile tl = tiles[t0 + blockIdx.x];
-    const int n0 = blockIdx.y * G2N;
+    const int n0 = blockIdx.y * BN;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     const int pg = warp & 3, rc = (warp >> 2) * 128 + lane * 4;   // this thread's picks pg*8 .. +7, its rows rc .. rc+3 of the tile
     const bool act = pg * 8 < tl.n;
@@ -894,12 +895,23 @@ __global__ void __launch_bounds__(256, 3) k_moe_gemm2(PfExp E, const PfTile* __r
     const uint4* qrow = (const uint4*) (base + r * NB * 16);
     const uint8_t* srow = base + (UP ? UP_QS : DN_QS) + r * NB;
     const int* rows = E.rows + tl.o0;
-    // this thread's x loads: pick tid / 8, k (tid % 8) * 2 .. +1 of the step
-    const int xp = tid >> 3, xk = (tid & 7) * 2;
+    // this thread's x loads: XV values of a pick's 16 k a step (BN 256: 2, 128: 4)
+    constexpr int XV = G2M * G2K / BN, XT = G2K / XV;
+    const int xp = tid / XT, xk = (tid % XT) * XV;
     const float* xrow = xp < tl.n ? xin + (size_t) (UP ? rows[xp] / TK : rows[xp]) * K + xk : nullptr;
     uint4 q = __ldg(qrow);
     float sc = e8m0_half(__ldg(srow));
-    float2 xv = xrow ? __ldg((const float2*) xrow) : make_float2(0.f, 0.f);
+    float xv[XV] = {};
+    auto ldx = [&](const float* p) {
+        if constexpr (XV == 4) {
+            const float4 v = __ldg((const float4*) p);
+            xv[0] = v.x, xv[1] = v.y, xv[2] = v.z, xv[3] = v.w;
+        } else {
+            const float2 v = __ldg((const float2*) p);
+            xv[0] = v.x, xv[1] = v.y;
+        }
+    };
+    if (xrow) ldx(xrow);
     float acc[8][4] = {};
     for (int s = 0; s < NS; ++s) {
         __syncthreads();
@@ -910,8 +922,8 @@ __global__ void __launch_bounds__(256, 3) k_moe_gemm2(PfExp E, const PfTile* __r
             for (int j = 0; j < 4; ++j)
 #pragma unroll
                 for (int b = 0; b < 4; ++b) ws[4 * j + b][tid] = lut[(w4[j] >> (8 * b + sh)) & 15] * sc;
-            xs[xk][xp] = xv.x;
-            xs[xk + 1][xp] = xv.y;
+#pragma unroll
+            for (int i = 0; i < XV; ++i) xs[xk + i][xp] = xv[i];
         }
         __syncthreads();
         if (s + 1 < NS) {
@@ -919,7 +931,7 @@ __global__ void __launch_bounds__(256, 3) k_moe_gemm2(PfExp E, const PfTile* __r
                 q = __ldg(qrow + (s + 1) / 2);
                 sc = e8m0_half(__ldg(srow + (s + 1) / 2));
             }
-            if (xrow) xv = __ldg((const float2*) (xrow + (s + 1) * G2K));
+            if (xrow) ldx(xrow + (s + 1) * G2K);
         }
         if (act) {
 #pragma unroll

@@ -695,6 +695,12 @@ __global__ void k_router(const float* __restrict__ logit, const float* __restric
 struct ExpSet {
     const uint8_t* p[TK];                  // each pick's half (slot)
     unsigned long long km = 0x9876543210ull;   // grid row y -> pick (km >> 4y) & 15 (k_exp_up2 / k_exp_down2; all picks in order by default)
+    // M5N_DEVCACHE (20 Dec): the slots from the card's own cache (dslot[k]), a pass for the picks whose half was there (pass 0) or
+    // copied this layer (pass 1, after k_cache_copy); dslot null: p[] as before
+    const uint8_t* pool = nullptr;
+    const int* dslot = nullptr;
+    const int* dmiss = nullptr;
+    int pass = 0;
 };
 // pick k's pointer without indexing the kernel parameter by a register (that copies all 10 to each thread's stack: 80 B a thread,
 // 18 Dec: the expert kernels ran at ~68 GB/s)
@@ -1060,7 +1066,8 @@ __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restri
     const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
     const bool on = lane < UPB;
     const int b = on ? lane : 0;
-    const uint8_t* base = pick(P, k);
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k);
     float x[32];
     load_x32<DEC>(x, lat + 32 * b);
     const uint4* qs = (const uint4*) base + (size_t) r0 * UPB + b;
@@ -1086,7 +1093,8 @@ __global__ void __launch_bounds__(256) k_exp_up2(ExpSet P, const float* __restri
 template <int DEC, int RPW>
 __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
     const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
-    const uint8_t* base = pick(P, k) + UP_QS + UP_SC;
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = (P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k)) + UP_QS + UP_SC;
     float xa[32], xb[32];
     load_x32<DEC>(xa, h + (size_t) k * FEC + 32 * lane);
     load_x32<DEC>(xb, h + (size_t) k * FEC + 32 * (lane + 32));
@@ -1111,6 +1119,101 @@ __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __rest
             s = warp_sum(s);
             if (lane == 0) y[(size_t) k * LAT + r0 + g + j] = s * wk;
         }
+    }
+}
+
+// ------------------------------------------------------------------ M5N_DEVCACHE (20 Dec): the experts' VRAM cache decided on the card,
+// without the host between a MoE block's router and its experts. The same policy on both cards (the same picks, one block, a fixed
+// order): a pick whose half is in a slot is a hit; a missing one takes the coldest slot (the oldest last use) that holds none of this
+// layer's picks, coldest first in pick order; every pick's slot becomes the most recent in pick order. k_cache_copy then copies the
+// missing halves from the page-locked RAM (read through the mapping) while the hits compute. The host's Lru is the same cache when
+// a chunk or a window runs: the state goes to the card before the one-token path and back before the host decides again.
+struct DCache {
+    int* slot_of = nullptr;     // [(moe layers + 1) x NE] the key's slot, -1: not in VRAM
+    int* owner = nullptr;       // [slots] the slot's key, -1: empty
+    unsigned* ts = nullptr;     // [slots] the slot's last use (larger: more recent)
+    unsigned* clock = nullptr;  // [1]
+    int* dslot = nullptr;       // [TK] this layer's picks' slots
+    int* dmiss = nullptr;       // [TK] 1: copied in this layer
+    int* cp = nullptr;          // [1 + 2 TK] the copies: their number, then (slot, key) pairs
+    unsigned long long* stat = nullptr;   // [2] hits, misses
+    int slots = 0, nkeys = 0;
+};
+__global__ void __launch_bounds__(256) k_cache_pick(DCache D, const int* __restrict__ sel, int mi) {
+    __shared__ int key[TK], slot[TK], vic[TK];
+    __shared__ unsigned long long red[32];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    if (t < TK) {
+        key[t] = mi * NE + sel[t];
+        slot[t] = D.slot_of[key[t]];
+    }
+    __syncthreads();
+    int nm = 0;
+#pragma unroll
+    for (int k = 0; k < TK; ++k) nm += slot[k] < 0;
+    for (int r = 0; r < nm; ++r) {   // the r-th coldest slot no pick of this layer holds
+        unsigned long long best = ~0ull;
+        for (int s = t; s < D.slots; s += blockDim.x) {
+            bool skip = false;
+#pragma unroll
+            for (int k = 0; k < TK; ++k) skip |= slot[k] == s;
+            for (int j = 0; j < r; ++j) skip |= vic[j] == s;
+            if (!skip) best = min(best, ((unsigned long long) D.ts[s] << 32) | (unsigned) s);
+        }
+        for (int o = 16; o; o >>= 1) best = min(best, (unsigned long long) __shfl_xor_sync(0xffffffffu, best, o));
+        if (lane == 0) red[w] = best;
+        __syncthreads();
+        if (t == 0) {
+            unsigned long long b = red[0];
+            for (int i = 1; i < (int) (blockDim.x >> 5); ++i) b = min(b, red[i]);
+            vic[r] = (int) (b & 0xffffffffull);
+        }
+        __syncthreads();
+    }
+    if (t == 0) {
+        unsigned clk = *D.clock;
+        int r = 0, ncp = 0;
+        for (int k = 0; k < TK; ++k) {
+            int s = slot[k], miss = 0;
+            if (s < 0) {
+                s = vic[r++], miss = 1;
+                const int old = D.owner[s];
+                if (old >= 0) D.slot_of[old] = -1;
+                D.owner[s] = key[k];
+                D.slot_of[key[k]] = s;
+                D.cp[1 + 2 * ncp] = s, D.cp[2 + 2 * ncp] = key[k], ++ncp;
+            }
+            D.ts[s] = ++clk;
+            D.dslot[k] = s, D.dmiss[k] = miss;
+        }
+        D.cp[0] = ncp;
+        *D.clock = clk;
+        D.stat[0] += (unsigned long long) (TK - ncp), D.stat[1] += (unsigned long long) ncp;
+    }
+}
+// the missing halves from the page-locked RAM (hexp: the device's view of the mapping) into their slots, 16 bytes a load
+__global__ void __launch_bounds__(256) k_cache_copy(DCache D, const uint8_t* __restrict__ hexp, uint8_t* __restrict__ pool) {
+    const int n = D.cp[0];
+    if (n == 0) return;
+    constexpr size_t W = HALF_EXP / 16;
+    const size_t total = (size_t) n * W, step = (size_t) gridDim.x * blockDim.x;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += 4 * step) {
+        uint4 v[4];
+        size_t at[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            at[u] = i + (size_t) u * step;
+            if (at[u] < total) {
+                const int j = (int) (at[u] / W);
+                v[u] = *((const uint4*) (hexp + (size_t) D.cp[2 + 2 * j] * HALF_EXP) + at[u] % W);
+            }
+        }
+#pragma unroll
+        for (int u = 0; u < 4; ++u)
+            if (at[u] < total) {
+                const int j = (int) (at[u] / W);
+                *((uint4*) (pool + (size_t) D.cp[1 + 2 * j] * HALF_EXP) + at[u] % W) = v[u];
+            }
     }
 }
 

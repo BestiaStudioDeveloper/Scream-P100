@@ -124,8 +124,13 @@ struct Lru {   // from hy4: the slots of one card, the same decisions on both ca
     std::list<int> lru;
     std::vector<std::list<int>::iterator> it;
     size_t hits = 0, misses = 0;
+    // M5N_PREFETCH: the slots copied in ahead for the next MoE layer (not yet used), and how many were copied / then used
+    std::vector<int> pend, pend_list;
+    size_t pf_copies = 0, pf_used = 0;
     void init(int slots) {
         owner.assign(slots, -1);
+        pend.assign(slots, -1);
+        pend_list.clear();
         it.resize(slots);
         for (int s = 0; s < slots; ++s) it[s] = lru.insert(lru.end(), s);
     }
@@ -171,8 +176,8 @@ struct Card {
     Pf pf;
     Win win;
     Mtp mtp;
-    cudaStream_t st{}, cst{}, xst{};   // xst: M5N_OVL's router and routed experts
-    cudaEvent_t evsel{}, evcp{}, evx{}, evexp{};
+    cudaStream_t st{}, cst{}, xst{}, cst2{};   // xst: M5N_OVL's router and routed experts; cst2: k_cache_copy
+    cudaEvent_t evsel{}, evcp{}, evx{}, evexp{}, evpred{}, evhr{}, evpick{}, evcopy{}, evld{}, evj{};
     std::vector<Block> B;
     float *out_norm = nullptr, *head_r = nullptr;
     Mat16 out;
@@ -183,11 +188,28 @@ struct Card {
     int* sel;
     uint8_t* iflag;
     int* hsel;   // mapped host
+    // M5N_PREFETCH (20 Dec): the next MoE block's router on this block's streams, its picks (hsel2, mapped) copied in ahead
+    float *xr2 = nullptr, *rl2 = nullptr, *wsel2 = nullptr;
+    int *sel2 = nullptr, *hsel2 = nullptr;
     unsigned* cnt;
     uint8_t* pool = nullptr;
     int slots = 0;
     Lru lru;
     uint8_t* hexp = nullptr;   // page-locked [moe layer][expert] halves
+    // M5N_DEVCACHE (20 Dec): the cache decided on the card (DCache), hexp as the kernels see it, a stream for k_cache_copy; dev_live: the
+    // card's state is the newer one, host_dirty: the host's Lru is
+    uint8_t* hexp_d = nullptr;
+    DCache dc{};
+    bool dev_live = false, host_dirty = true;
+    // M5N_GRAPHS (20 Dec): the one-token path as graphs of the parts between the host's decisions (gsegs in order; after each one: 1
+    // the attention of block il, 2 the host's experts of block il, 0 the end); gcap while they are captured, xfork: xst forked in
+    // the part being captured
+    struct GSeg {
+        cudaGraphExec_t ex;
+        int type, il;
+    };
+    std::vector<GSeg> gsegs;
+    bool gcap = false, xfork = false, gready = false;
     size_t vram = 0;
     Xch X8{};                  // phase 2: the exchange in 8-byte words (P2P or mapped host memory)
     std::vector<float*> snapbuf;   // serving: snapshots of the recurrent states (every GDP block's S, then its conv state)
@@ -378,6 +400,8 @@ static void load_card(Model& M, int c) {
     K.cnt = (unsigned*) dalloc(K, 64);
     CK(cudaMemset(K.cnt, 0, 64));
     CK(cudaHostAlloc((void**) &K.hsel, 64, cudaHostAllocMapped | cudaHostAllocPortable));
+    K.xr2 = f(N); K.rl2 = f(NE); K.wsel2 = f(TK); K.sel2 = (int*) dalloc(K, TK * 4);
+    CK(cudaHostAlloc((void**) &K.hsel2, 64, cudaHostAllocMapped | cudaHostAllocPortable));
 }
 
 // the MTP head on card c (blk.<mtp_il>): its MQA split as the trunk's (q heads 8 / 8, K / V / indexer whole), its MoE as the
@@ -571,6 +595,8 @@ struct Barrier {
 // a prompt's next chunk: cmax and the rest; M5N_BAL=1 (test program only): the rest in ceil(rest / cmax) equal chunks (19 Dec
 // night, d_long: 7.34 s against 7.21, and writing after it hit 77 % of the experts against 87 %: the last chunk warms the cache)
 static int g_bal = 0;
+// M5N_PICK_TRACE=FILE (20 Dec): card 0 appends each MoE layer's picks of the one-token path (int32 layer, then TK int32 experts)
+static std::FILE* g_trace = nullptr;
 static int chunk_len(int rest, int cmax) {
     if (!g_bal) return std::min(rest, cmax);
     const int n = (rest + cmax - 1) / cmax;
@@ -635,6 +661,108 @@ struct Engine {
     // kernels and inputs: the same bits.
     int ovl = 1;
     int attn2 = 1;   // the token path's attention as k_attn_sc + k_attn_v (k_attn_f's bits, 19 Dec night; M5N_ATTN2=0: k_attn_f)
+    // M5N_PREFETCH=1 (20 Dec): a MoE block also runs the next MoE block's router on its streams (an early read) and copies the
+    // predicted halves in ahead; a later pick of a slot whose copy may still run waits for the copies (caching only: the same bits)
+    int prefetch = 0;
+    int next_moe_of(int il) const {
+        for (int j = il + 1; j < M.nb; ++j)
+            if (M.cards[0].B[j].moe) return j;
+        return -1;
+    }
+    // M5N_DEVCACHE=1 (20 Dec): the one-token path's experts decided on the card (k_cache_pick, k_cache_copy), no host between the
+    // router and the experts. The host's Lru and the card's DCache are one cache, moved to whichever side decides next
+    int devcache = 0;
+    int dc_blocks = 12;   // k_cache_copy's blocks (M5N_DC_BLOCKS; 20 Dec: 112 took the mixer's SMs, 60.6 against 68.5 tok/s)
+    void dcache_alloc(Card& K) {
+        DCache& D = K.dc;
+        if (D.slot_of && D.slots == K.slots) return;
+        if (D.slot_of) {
+            for (void* p : {(void*) D.slot_of, (void*) D.owner, (void*) D.ts, (void*) D.clock, (void*) D.dslot, (void*) D.dmiss, (void*) D.cp, (void*) D.stat})
+                CK(cudaFree(p));
+        }
+        D.nkeys = (M.nmoe + 1) * NE, D.slots = K.slots;
+        auto ia = [](size_t n) { void* p = nullptr; CK(cudaMalloc(&p, n)); return p; };
+        D.slot_of = (int*) ia((size_t) D.nkeys * 4), D.owner = (int*) ia((size_t) D.slots * 4), D.ts = (unsigned*) ia((size_t) D.slots * 4);
+        D.clock = (unsigned*) ia(4), D.dslot = (int*) ia(TK * 4), D.dmiss = (int*) ia(TK * 4), D.cp = (int*) ia((1 + 2 * TK) * 4);
+        D.stat = (unsigned long long*) ia(16);
+        CK(cudaMemset(D.stat, 0, 16));
+        if (!K.hexp_d) CK(cudaHostGetDevicePointer((void**) &K.hexp_d, K.hexp, 0));
+    }
+    // the host's Lru to the card: slot_of, owner, the last uses in the Lru's order (the coldest 1)
+    void cache_to_dev(Card& K) {
+        CK(cudaStreamSynchronize(K.st));
+        dcache_alloc(K);
+        const Lru& U = K.lru;
+        DCache& D = K.dc;
+        std::vector<int> so((size_t) D.nkeys, -1);
+        std::vector<unsigned> ts((size_t) D.slots, 0);
+        for (int s = 0; s < D.slots; ++s)
+            if (U.owner[(size_t) s] >= 0) so[(size_t) U.owner[(size_t) s]] = s;
+        unsigned t = 0;
+        for (int s : U.lru) ts[(size_t) s] = ++t;
+        CK(cudaMemcpy(D.slot_of, so.data(), so.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(D.owner, U.owner.data(), (size_t) D.slots * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(D.ts, ts.data(), ts.size() * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(D.clock, &t, 4, cudaMemcpyHostToDevice));
+    }
+    void cache_stats(Card& K) {   // the card's hit and miss counts into the host's Lru
+        if (!K.dc.stat) return;
+        unsigned long long st[2];
+        CK(cudaMemcpy(st, K.dc.stat, 16, cudaMemcpyDeviceToHost));
+        CK(cudaMemset(K.dc.stat, 0, 16));
+        K.lru.hits += st[0], K.lru.misses += st[1];
+    }
+    // the card's cache back to the host's Lru: owners, then the list in the order of the last uses
+    void cache_from_dev(Card& K) {
+        CK(cudaStreamSynchronize(K.st));
+        Lru& U = K.lru;
+        DCache& D = K.dc;
+        std::vector<unsigned> ts((size_t) D.slots);
+        CK(cudaMemcpy(U.owner.data(), D.owner, (size_t) D.slots * 4, cudaMemcpyDeviceToHost));
+        CK(cudaMemcpy(ts.data(), D.ts, ts.size() * 4, cudaMemcpyDeviceToHost));
+        U.slot_of.clear();
+        for (int s = 0; s < D.slots; ++s)
+            if (U.owner[(size_t) s] >= 0) U.slot_of[U.owner[(size_t) s]] = s;
+        std::vector<int> order((size_t) D.slots);
+        for (int s = 0; s < D.slots; ++s) order[(size_t) s] = s;
+        std::sort(order.begin(), order.end(), [&](int a, int b) { return ts[(size_t) a] < ts[(size_t) b]; });
+        U.lru.clear();
+        for (int s : order) U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+        cache_stats(K);
+    }
+    void host_cache(Card& K) {   // before the host's Lru decides: the card's newer state first
+        if (K.dev_live) cache_from_dev(K), K.dev_live = false;
+        K.host_dirty = true;
+    }
+    // the predicted picks of MoE layer mi into the coldest slots that hold no pick of the current layer (cur: its keys)
+    void prefetch_experts(Card& K, int mi, const int* pp, const int* cur) {
+        host_cache(K);
+        Lru& U = K.lru;
+        std::vector<char> keep((size_t) K.slots, 0);
+        for (int k = 0; k < TK; ++k) {
+            auto f = U.slot_of.find(cur[k]);
+            if (f != U.slot_of.end()) keep[(size_t) f->second] = 1;
+        }
+        for (int k = 0; k < TK; ++k) {
+            const int key = mi * NE + pp[k];
+            if (U.slot_of.count(key)) continue;
+            int s = -1;
+            for (int cnd : U.lru)
+                if (!keep[(size_t) cnd] && U.pend[(size_t) cnd] < 0) { s = cnd; break; }
+            if (s < 0) return;
+            if (U.owner[(size_t) s] >= 0) U.slot_of.erase(U.owner[(size_t) s]);
+            U.owner[(size_t) s] = key;
+            U.slot_of[key] = s;
+            U.pend[(size_t) s] = mi;
+            U.pend_list.push_back(s);
+            keep[(size_t) s] = 1;
+            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + ((size_t) mi * NE + pp[k]) * HALF_EXP, HALF_EXP,
+                               cudaMemcpyHostToDevice, K.cst));
+            U.lru.erase(U.it[(size_t) s]);
+            U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
+            ++U.pf_copies;
+        }
+    }
     // the indexer's flags: the ITOP largest of n scores (topk2: k_topk_hist / k_topk_sel / k_topk_flag2 / k_topk_ties, the same set;
     // M5N_TOPK2=0: k_topk_flags's one block)
     int topk2 = 1;
@@ -696,22 +824,156 @@ struct Engine {
         lay[il].insert(lay[il].end(), row.begin(), row.end());
     }
 
+    // ================================================================== M5N_GRAPHS=1 (20 Dec): the one-token path (with its head) as CUDA
+    // graphs of the parts between the host's decisions: token2 runs once capturing (gcap: nothing runs; at each MoE block's experts
+    // and each attention a part ends and the next begins), then each token launches the parts in order with the attention (it
+    // depends on pos) and the host's experts between them: ~40 graph launches instead of ~500 kernel launches. The same kernels
+    // and arguments: the same bits.
+    int graphs = 0;
+    bool graph_ok() const { return graphs && ovl && !devcache && !prefetch && !dump_layers && !g_trace; }
+    // an event of the part being captured that the host or another stream waits for out of the graph (an external event node)
+    void rec(Card& K, cudaEvent_t e, cudaStream_t s) {
+        if (K.gcap) CK(cudaEventRecordWithFlags(e, s, cudaEventRecordExternal));
+        else CK(cudaEventRecord(e, s));
+    }
+    void seg_begin(Card& K) {
+        CK(cudaStreamBeginCapture(K.st, cudaStreamCaptureModeThreadLocal));
+        K.xfork = false;
+    }
+    void seg_end(Card& K, int type, int il) {
+        if (K.xfork) {   // xst back into st before the part ends
+            CK(cudaEventRecord(K.evj, K.xst));
+            CK(cudaStreamWaitEvent(K.st, K.evj, 0));
+            K.xfork = false;
+        }
+        cudaGraph_t g = nullptr;
+        CK(cudaStreamEndCapture(K.st, &g));
+        cudaGraphExec_t ex = nullptr;
+        CK(cudaGraphInstantiate(&ex, g, 0));
+        CK(cudaGraphDestroy(g));
+        K.gsegs.push_back({ex, type, il});
+    }
+    void drop_graphs() {
+        for (int c = 0; c < NC; ++c) {
+            Card& K = M.cards[c];
+            if (K.gsegs.empty()) continue;
+            CK(cudaSetDevice(c));
+            for (auto& g : K.gsegs) CK(cudaGraphExecDestroy(g.ex));
+            K.gsegs.clear();
+            K.gready = false;
+        }
+    }
+    // one token at pos on card c through the graphs (captured at the first call)
+    void token2g(int c, int pos) {
+        Card& K = M.cards[c];
+        CK(cudaSetDevice(c));
+        if (!K.gready) {
+            K.gcap = true;
+            token2(c, pos, true);
+            K.gcap = false;
+            K.gready = true;
+            if (c == 0) std::fprintf(stderr, "m5n: the one-token path as %zu graphs a card\n", K.gsegs.size());
+        }
+        for (const auto& g : K.gsegs) {
+            CK(cudaGraphLaunch(g.ex, K.st));
+            if (g.type == 1) attn_mixer(K, K.B[(size_t) g.il], pos);
+            else if (g.type == 2) moe_host_experts(K, K.B[(size_t) g.il], c, -1);
+        }
+        CK(cudaStreamSynchronize(K.st));
+    }
+    // a token: through the graphs when they may run (a head and M5N_GRAPHS), else token2
+    void token_any(int c, int pos, bool head) {
+        if (head && graph_ok()) token2g(c, pos);
+        else token2(c, pos, head);
+    }
+    // an attention block's mixer for one token at pos (MQA over the cache, the indexer past ITOP positions)
+    void attn_mixer(Card& K, const Block& b, int pos) {
+        mv2(K, b.aw, K.xa, K.ay);
+        k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
+        k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
+        k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
+        const uint8_t* fl = nullptr;
+        if (pos + 1 > ITOP) {
+            k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
+            mv2(K, b.iqb, K.iqx, K.iq);
+            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
+            k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore);
+            topk_flags(K, pos + 1);
+            fl = K.iflag;
+        }
+        if (attn2) {
+            const int nk = pos + 1, nb = (nk + AKB - 1) / AKB;
+            k_attn_sc<<<nb, 256, 0, K.st>>>(K.ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
+            k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, K.ao);
+        } else
+            k_attn_f<<<QHC, HD, 0, K.st>>>(K.ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, K.ao);
+        mv2(K, b.awo, K.ao, K.part);
+    }
+    // a MoE block's routed experts as the host decides them (the router's picks out of evsel); K.st waits for them (evexp)
+    void moe_host_experts(Card& K, const Block& b, int c, int pred_nl) {
+        CK(cudaEventSynchronize(K.evsel));
+        int picks[TK];
+        std::memcpy(picks, (const void*) K.hsel, sizeof picks);
+        if (g_trace && c == 0) {
+            const int32_t mi = b.mi;
+            std::fwrite(&mi, 4, 1, g_trace), std::fwrite(picks, 4, TK, g_trace);
+        }
+        bool miss[TK];
+        const ExpSet P = experts(K, b.mi, picks, miss);
+        if (pred_nl >= 0) {   // the next MoE block's predicted halves, copied in after this block's misses
+            CK(cudaEventSynchronize(K.evpred));
+            int pp[TK], cur[TK];
+            std::memcpy(pp, (const void*) K.hsel2, sizeof pp);
+            for (int k = 0; k < TK; ++k) cur[k] = b.mi * NE + picks[k];
+            prefetch_experts(K, K.B[pred_nl].mi, pp, cur);
+        }
+        if (ovl) {   // the picks in VRAM at once on xst, the copied ones after evcp; K.st waits for all before the join
+            ExpSet H = P, Q = P;
+            int nh = 0, nq = 0;
+            H.km = Q.km = 0;
+            for (int k = 0; k < TK; ++k)
+                if (miss[k]) Q.km |= (unsigned long long) k << (4 * nq++);
+                else H.km |= (unsigned long long) k << (4 * nh++);
+            CK(cudaStreamWaitEvent(K.xst, K.evld, 0));
+            if (nh) exp_up(K, H, nh, K.xst), exp_down(K, H, nh, K.xst);
+            if (nq) {
+                CK(cudaStreamWaitEvent(K.xst, K.evcp, 0));
+                exp_up(K, Q, nq, K.xst), exp_down(K, Q, nq, K.xst);
+            }
+            CK(cudaEventRecord(K.evexp, K.xst));
+            CK(cudaStreamWaitEvent(K.st, K.evexp, 0));
+        } else {
+            CK(cudaStreamWaitEvent(K.st, K.evcp, 0));
+            exp_up(K, P);
+            exp_down(K, P);
+        }
+    }
+
     // phase 2 (19 Dec): one token at position pos on card c with the fused kernels (k_start, k_join, k_join_lat, k_gdp_conv_l2n),
     // k_mv2, the register experts and the 8-byte exchange. The same bits as token() (tools/test_m5n.sh: cmp the logits)
     void token2(int c, int pos, bool head = true) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));
+        const bool dcs = devcache && ovl;   // M5N_DEVCACHE: the experts' cache on the card
+        if (dcs) {
+            if (K.host_dirty) cache_to_dev(K), K.host_dirty = false;
+            K.dev_live = true;
+        }
         const float eps = M.eps_rms;
+        if (K.gcap) seg_begin(K);
         k_start<<<1, 1024, 0, K.st>>>(hemb, K.streams, HcRd{K.B[0].hca_r, K.B[0].attn_norm, K.xa}, eps);
         if (K.B[0].moe) k_hc_read<<<1, 1024, 0, K.st>>>(K.streams, K.B[0].hcm_r, K.B[0].pre_norm, K.xr, eps);
         HcRd r1, r2;
+        int pred_nl = -1;   // M5N_PREFETCH: the MoE block this block predicted (its router ran on these streams)
         for (int il = 0; il < M.nb; ++il) {
             Block& b = K.B[il];
+            pred_nl = -1;
             if (b.moe) {
                 const cudaStream_t s = ovl ? K.xst : K.st;
                 if (ovl) {
                     CK(cudaEventRecord(K.evx, K.st));
                     CK(cudaStreamWaitEvent(K.xst, K.evx, 0));
+                    if (K.gcap) K.xfork = true;
                 }
                 if (router2 && b.router16.d) {   // (k_router's picks and weights, k_mv_bf16x4's sums)
                     k_mv_bf16x4b<<<NE / 8, 256, 0, s>>>(b.router16.d, N, NE, K.xr, K.rl);
@@ -720,8 +982,29 @@ struct Engine {
                     router_mv(K, b, s);
                     k_router<<<1, NE, 0, s>>>(K.rl, b.rbias, M.wscale, K.sel, K.wsel, K.hsel);
                 }
-                CK(cudaEventRecord(K.evsel, s));
+                rec(K, K.evsel, s);   // (M5N_GRAPHS: an event the host waits for out of the graph)
+                if (dcs) {   // the card's cache: this layer's slots, and the copies of the missing halves beside the hits
+                    k_cache_pick<<<1, 256, 0, K.xst>>>(K.dc, K.sel, b.mi);
+                    CK(cudaEventRecord(K.evpick, K.xst));
+                    CK(cudaStreamWaitEvent(K.cst2, K.evpick, 0));
+                    k_cache_copy<<<dc_blocks, 256, 0, K.cst2>>>(K.dc, K.hexp_d, K.pool);
+                    CK(cudaEventRecord(K.evcopy, K.cst2));
+                }
                 mv2(K, b.ldown, K.xr, K.lat, 0, 0, s);
+                rec(K, K.evld, s);    // (the experts on xst wait for the latent down: out of a graph, stream order no longer says it)
+                pred_nl = -1;
+                if (ovl && prefetch && !dcs) {   // the next MoE block's router on these streams: its picks, copied in ahead
+                    const int nl = next_moe_of(il);
+                    if (nl >= 0 && K.B[nl].router16.d) {
+                        const Block& nb = K.B[nl];
+                        k_hc_read<<<1, 1024, 0, K.xst>>>(K.streams, nb.hcm_r, nb.pre_norm, K.xr2, eps);
+                        CK(cudaEventRecord(K.evhr, K.xst));
+                        k_mv_bf16x4b<<<NE / 8, 256, 0, K.xst>>>(nb.router16.d, N, NE, K.xr2, K.rl2);
+                        k_router2<<<1, NE, 0, K.xst>>>(K.rl2, nb.rbias, M.wscale, K.sel2, K.wsel2, K.hsel2);
+                        CK(cudaEventRecord(K.evpred, K.xst));
+                        pred_nl = nl;
+                    }
+                }
             }
             if (b.kind == K_GDP) {
                 mv2(K, b.gw, K.xa, K.gy);
@@ -729,33 +1012,17 @@ struct Engine {
                 k_gdp_core<<<dim3(GHC, 4), 64, 0, K.st>>>(b.S, K.gc, K.gy + GCH_C + GZ_C, b.dtb, b.A, K.go);
                 k_gdp_out<<<1, 32 * GHC, 0, K.st>>>(K.go, K.gy + GCH_C, b.snorm, K.gn, eps);
                 mv2(K, b.gwo, K.gn, K.part);
-            } else {
-                mv2(K, b.aw, K.xa, K.ay);
-                k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
-                k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
-                k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
-                const uint8_t* fl = nullptr;
-                if (pos + 1 > ITOP) {
-                    k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
-                    mv2(K, b.iqb, K.iqx, K.iq);
-                    k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
-                    k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore);
-                    topk_flags(K, pos + 1);
-                    fl = K.iflag;
-                }
-                if (attn2) {
-                    const int nk = pos + 1, nb = (nk + AKB - 1) / AKB;
-                    k_attn_sc<<<nb, 256, 0, K.st>>>(K.ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
-                    k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, K.ao);
-                } else
-                    k_attn_f<<<QHC, HD, 0, K.st>>>(K.ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, K.ao);
-                mv2(K, b.awo, K.ao, K.part);
-            }
+            } else if (K.gcap) {   // M5N_GRAPHS: the attention (it depends on pos) runs between two graphs
+                seg_end(K, 1, il);
+                seg_begin(K);
+            } else
+                attn_mixer(K, b, pos);
             if (b.dense || b.moe) {
                 r1 = HcRd{b.hcf_r, b.ffn_norm, K.xf};
                 r2 = HcRd{};
             } else
                 next_reads(K, il, r1, r2);
+            if (pred_nl >= 0) CK(cudaStreamWaitEvent(K.st, K.evhr, 0));   // (the early read is done before the join writes the streams)
             k_join<<<1, 1024, 0, K.st>>>(K.part, K.X8, c, K.streams, b.hca_m, b.hca_w, r1, r2, eps);
             if (b.dense) {
                 mv2(K, b.fu, K.xf, K.sh, 1);
@@ -765,30 +1032,20 @@ struct Engine {
             } else if (b.moe) {
                 mv2(K, b.su, K.xf, K.sh, 1);
                 mv2(K, b.sd, K.sh, K.part);
-                CK(cudaEventSynchronize(K.evsel));
-                int picks[TK];
-                std::memcpy(picks, (const void*) K.hsel, sizeof picks);
-                bool miss[TK];
-                const ExpSet P = experts(K, b.mi, picks, miss);
-                if (ovl) {   // the picks in VRAM at once on xst, the copied ones after evcp; K.st waits for all before the join
-                    ExpSet H = P, Q = P;
-                    int nh = 0, nq = 0;
-                    H.km = Q.km = 0;
-                    for (int k = 0; k < TK; ++k)
-                        if (miss[k]) Q.km |= (unsigned long long) k << (4 * nq++);
-                        else H.km |= (unsigned long long) k << (4 * nh++);
-                    if (nh) exp_up(K, H, nh, K.xst), exp_down(K, H, nh, K.xst);
-                    if (nq) {
-                        CK(cudaStreamWaitEvent(K.xst, K.evcp, 0));
-                        exp_up(K, Q, nq, K.xst), exp_down(K, Q, nq, K.xst);
-                    }
+                if (dcs) {   // the card decided (k_cache_pick): the picks in VRAM at once, the copied ones after k_cache_copy
+                    ExpSet H{};
+                    H.pool = K.pool, H.dslot = K.dc.dslot, H.dmiss = K.dc.dmiss, H.pass = 0;
+                    exp_up(K, H, TK, K.xst), exp_down(K, H, TK, K.xst);
+                    CK(cudaStreamWaitEvent(K.xst, K.evcopy, 0));
+                    H.pass = 1;
+                    exp_up(K, H, TK, K.xst), exp_down(K, H, TK, K.xst);
                     CK(cudaEventRecord(K.evexp, K.xst));
                     CK(cudaStreamWaitEvent(K.st, K.evexp, 0));
-                } else {
-                    CK(cudaStreamWaitEvent(K.st, K.evcp, 0));
-                    exp_up(K, P);
-                    exp_down(K, P);
-                }
+                } else if (K.gcap) {   // M5N_GRAPHS: the host decides between two graphs
+                    seg_end(K, 2, il);
+                    seg_begin(K);
+                } else
+                    moe_host_experts(K, b, c, pred_nl);
                 k_join_lat<<<1, LAT, 0, K.st>>>(K.ey, K.X8, c, b.rnorm, K.latn, eps);
                 mv2(K, b.lup, K.latn + LATC * c, K.part, 0, 1);
                 next_reads(K, il, r1, r2);
@@ -802,6 +1059,10 @@ struct Engine {
             CK(cudaMemcpyAsync(am[c], K.am, 8, cudaMemcpyDeviceToHost, K.st));
             if (!dump.empty()) CK(cudaMemcpyAsync(hlog + (size_t) VH * c, K.logits, (size_t) VH * 4, cudaMemcpyDeviceToHost, K.st));
         }
+        if (K.gcap) {
+            seg_end(K, 0, -1);
+            return;
+        }
         CK(cudaStreamSynchronize(K.st));
     }
     void xchg(Card& K, const float* part, int n, float* full) {
@@ -812,6 +1073,7 @@ struct Engine {
     // the picks' slots on card c (copies of the missing halves on its copy stream, then evcp)
     // (miss: which picks wait for a copy of this call)
     ExpSet experts(Card& K, int mi, const int* picks, bool* miss = nullptr) {
+        host_cache(K);
         Lru& U = K.lru;
         ExpSet P{};
         int got[TK];
@@ -826,6 +1088,7 @@ struct Engine {
                 if (f != U.slot_of.end()) {
                     s = f->second;
                     ++U.hits;
+                    if (U.pend[(size_t) s] == mi) ms[k] = true, ++U.pf_used;   // copied in ahead: its copy may still run
                 } else {
                     for (int cnd : U.lru) {   // the coldest slot not holding one of this layer's picks
                         bool mine = false;
@@ -846,6 +1109,8 @@ struct Engine {
             U.it[s] = U.lru.insert(U.lru.end(), s);
             P.p[k] = K.pool + (size_t) s * HALF_EXP;
         }
+        for (int s : U.pend_list) U.pend[(size_t) s] = -1;   // this layer's prefetched halves: from now on plain slots
+        U.pend_list.clear();
         if (miss) std::memcpy(miss, ms, sizeof ms);
         CK(cudaEventRecord(K.evcp, K.cst));
         return P;
@@ -984,9 +1249,11 @@ struct Engine {
     int pf_resfirst = 0;   // M5N_PF_RES=1: the chunk's resident experts first, in one launch (19 Dec night: 582 tok/s against 646, off)
     int attnT = 2;   // the chunk's attention: 2 / 4 query heads a block (k_attn_T4, k_attn_T's bits), 1: k_attn_T (M5N_ATTNT)
     int idx2 = 1;    // the chunk's indexer scores with k_idx_score_T2 (IQB queries a key row, the same bits; M5N_IDX2=0: k_idx_score_T)
+    int pf_dn128 = 0;   // M5N_DN128=1: the chunk's DOWN experts with k_moe_gemm2<false, 128> (the same sums; 20 Dec: 648 tok/s either way, off)
     // warm: the last chunk of a prompt leaves its experts in the VRAM slots (copied from staging on the card), so the writing
     // after it starts with a warm cache as after a prompt read token by token
     void experts_pf(Card& K, const Block& b, int T, bool warm) {
+        host_cache(K);
         Pf& P = K.pf;
         CK(cudaEventSynchronize(P.ev_sel));
         const int np = T * TK;
@@ -1108,7 +1375,10 @@ struct Engine {
             if (pf_gemm == 2 && nup > 0) {
                 static_assert(G2M == GBM, "k_moe_gemm2 takes k_moe_gemm's tiles");
                 k_moe_gemm2<true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
-                k_moe_gemm2<false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
+                if (pf_dn128)
+                    k_moe_gemm2<false, 128><<<dim3(nup, LAT / 128), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
+                else
+                    k_moe_gemm2<false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
             } else if (pf_gemm && nup > 0) {
                 k_moe_gemm<true><<<dim3(nup, FEC / GBN), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
                 k_moe_gemm<false><<<dim3(nup, LAT / GBN), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
@@ -1298,6 +1568,7 @@ struct Engine {
     // a window's experts: the distinct picks in pick order through the LRU (misses copied into the coldest slots no pick of the
     // window holds, as the token path), then phase 3's tile kernels over the slots (the token path's bits)
     void experts_w(Card& K, const Block& b, int T) {
+        host_cache(K);
         Win& W = K.win;
         Lru& U = K.lru;
         CK(cudaEventSynchronize(K.evsel));
@@ -1701,6 +1972,13 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
             CK(cudaStreamCreateWithFlags(&K.xst, cudaStreamNonBlocking));
             CK(cudaEventCreateWithFlags(&K.evx, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&K.evexp, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&K.evpred, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&K.evhr, cudaEventDisableTiming));
+            CK(cudaStreamCreateWithFlags(&K.cst2, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&K.evpick, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&K.evcopy, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&K.evld, cudaEventDisableTiming));
+            CK(cudaEventCreateWithFlags(&K.evj, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&K.evsel, cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&K.evcp, cudaEventDisableTiming));
             int mi = 0;
@@ -1757,6 +2035,11 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
+    if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
+    if (const char* v = env("M5N_PREFETCH")) E.prefetch = atoi(v);
+    if (const char* v = env("M5N_DEVCACHE")) E.devcache = atoi(v);
+    if (const char* v = env("M5N_GRAPHS")) E.graphs = atoi(v);
+    if (const char* v = env("M5N_DC_BLOCKS")) E.dc_blocks = std::max(1, atoi(v));
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_BAL")) g_bal = atoi(v);
     if (const char* v = env("M5N_RPW_UP")) E.rpw_up = atoi(v);
@@ -1805,12 +2088,12 @@ struct M5nServe : q4e::ServeEngine {
         E.set_emb(tok, pos);
         std::thread t1([&]() {
             bind_node(1);
-            E.token2(1, pos, head);
+            E.token_any(1, pos, head);
         });
         {
             static thread_local bool bound = false;   // this thread drives card 0 (bound to its node once)
             if (!bound) bind_node(0), bound = true;
-            E.token2(0, pos, head);
+            E.token_any(0, pos, head);
         }
         t1.join();
         return head ? (E.am[0][0] >= E.am[1][0] ? f2i(E.am[0][1]) : f2i(E.am[1][1])) : -1;
@@ -2029,10 +2312,16 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
+    if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
+    if (const char* v = env("M5N_PREFETCH")) E.prefetch = atoi(v);
+    if (const char* v = env("M5N_DEVCACHE")) E.devcache = atoi(v);
+    if (const char* v = env("M5N_GRAPHS")) E.graphs = atoi(v);
+    if (const char* v = env("M5N_DC_BLOCKS")) E.dc_blocks = std::max(1, atoi(v));
+    if (const char* v = env("M5N_PICK_TRACE")) g_trace = std::fopen(v, "wb");
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_GDP2")) E.gdp2 = atoi(v);
     const int bal0 = g_bal;
-    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, mv3, router2; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.mv3, E.router2};
+    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, mv3, router2, pf_dn128, prefetch, devcache, graphs; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.mv3, E.router2, E.pf_dn128, E.prefetch, E.devcache, E.graphs};
     for (size_t rep = 0; rep < sweep.size(); ++rep) {
         if (rep > 0) {   // a fresh conversation: the recurrent states to zero (K/V are written again position by position)
             for (int c = 0; c < NC; ++c) {
@@ -2050,7 +2339,8 @@ int main(int argc, char** argv) {
         if (!cfg.empty()) {
             old = false;
             E.dec = E0.dec, E.rpw_up = E0.rpw_up, E.rpw_dn = E0.rpw_dn, E.mv_old = E0.mv_old, E.mv_big = E0.mv_big, E.mv_mid = E0.mv_mid;
-            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.mv3 = E0.mv3, E.router2 = E0.router2, g_bal = bal0;
+            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.mv3 = E0.mv3, E.router2 = E0.router2, E.pf_dn128 = E0.pf_dn128, E.prefetch = E0.prefetch, E.devcache = E0.devcache, E.graphs = E0.graphs, g_bal = bal0;
+            E.drop_graphs();   // (each run its own settings: captured again)
             std::string kv;
             for (char ch : cfg + ",")
                 if (ch == ',') {
@@ -2072,6 +2362,11 @@ int main(int argc, char** argv) {
                     else if (k == "ix") E.idx2 = atoi(v.c_str());
                     else if (k == "m3") E.mv3 = atoi(v.c_str());
                     else if (k == "rt") E.router2 = atoi(v.c_str());
+                    else if (k == "d1") E.pf_dn128 = atoi(v.c_str());
+                    else if (k == "pf") E.prefetch = atoi(v.c_str());
+                    else if (k == "dc") E.devcache = atoi(v.c_str());
+                    else if (k == "gr") E.graphs = atoi(v.c_str());
+                    else if (k == "db") E.dc_blocks = std::max(1, atoi(v.c_str()));
                     else if (k == "pd") E.pf_dn = atoi(v.c_str()) == 6 ? 6 : 4;
                     else if (k == "mv") {
                         if (v == "old") E.mv_old = true;
@@ -2091,7 +2386,7 @@ int main(int argc, char** argv) {
         const int total = (int) toks.size() + gen;
         double tp = now_s(), tg = 0;
         int next = -1;
-        const size_t h0 = M.cards[0].lru.hits, m0 = M.cards[0].lru.misses;
+        const size_t h0 = M.cards[0].lru.hits, m0 = M.cards[0].lru.misses, pc0 = M.cards[0].lru.pf_copies, pu0 = M.cards[0].lru.pf_used;
         int pos0 = 0;
         if (chunk > 0 && !old) {   // the prompt in chunks; its logits a token at a time from the chunk's head reads
             if (!E.hembT) CK(cudaHostAlloc((void**) &E.hembT, (size_t) chunk * N * 4, cudaHostAllocPortable));
@@ -2126,7 +2421,7 @@ int main(int argc, char** argv) {
                 th.emplace_back([&, c]() {
                     bind_node(c);
                     if (old) E.token(c, pos);
-                    else E.token2(c, pos);
+                    else E.token_any(c, pos, true);
                 });
             for (auto& t : th) t.join();
             th.clear();
@@ -2190,10 +2485,18 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "m5n: windows of %d: %d rounds, %d drafts accepted (%.2f tokens a round)\n", wT, rounds, acc,
                          (double) (acc + rounds) / std::max(1, rounds));
         }
+        for (int c = 0; c < NC; ++c)   // (M5N_DEVCACHE: the card's counts)
+            if (M.cards[c].dev_live) {
+                CK(cudaSetDevice(c));
+                E.cache_stats(M.cards[c]);
+            }
         const size_t hh = M.cards[0].lru.hits - h0, mm = M.cards[0].lru.misses - m0;
         if (gen > 0)
             std::fprintf(stderr, "m5n: %d tokens written in %.2f s = %.2f tok/s; experts: %zu hits, %zu misses (%.1f %%)\n", gen, now_s() - tg,
                          gen / (now_s() - tg), hh, mm, 100.0 * hh / std::max<size_t>(1, hh + mm));
+        if (gen > 0 && M.cards[0].lru.pf_copies > pc0)
+            std::fprintf(stderr, "m5n: prefetch: %zu halves copied ahead, %zu of them used\n", M.cards[0].lru.pf_copies - pc0,
+                         M.cards[0].lru.pf_used - pu0);
         if (flog) std::fclose(flog);
         if (fgen) std::fclose(fgen);
         std::printf("tokens%s:", suf.c_str());
@@ -2212,5 +2515,6 @@ int main(int argc, char** argv) {
                 }
         }
     }
+    if (g_trace) std::fclose(g_trace);
     return 0;
 }

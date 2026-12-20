@@ -5,12 +5,12 @@ Our own engine for Mistral AI's **Mistral 5 Nano** preview (`NemoChonk-Nano-95B-
 head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork; the model's math follows llama.cpp's
 `src/models/nemochonk.cpp`, written from its description.
 
-## Status (19 Dec 2026, two P100 at 125 W)
+## Status (20 Dec 2026, two P100 at 125 W)
 
 | | |
 |---|---|
 | Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
-| Writing | **57–65 tok/s** one token at a time (code); after a 4,198-token prompt 47–53, after a 33,577-token one 39–43; ~50 through the server |
+| Writing | **66–70 tok/s** one token at a time (code) with the host CPU at its full clock, 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
 | Reading | prompts in chunks of 2,048: a 4,198-token prompt at **665 tok/s**, a 33,577-token one at **~600 tok/s**; a conversation's next turn reads only its new tokens |
 | Context | 128k tested (K/V: 10 KB a position on each card) |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
@@ -112,10 +112,34 @@ and top-1 on all four prompts (`d_long` with `LAST=64`).
 | `M5N_MTP=0` | head loaded (`run_server.sh`: 0) | skip the MTP head (saves ~265 MB VRAM for expert slots, and 1.7 GB RAM) |
 | `M5N_EFFORT`, `M5N_TEMP`, `M5N_TOP_P` | high, 0.7, 0.95 | the server's defaults when a request sets none |
 | `M5N_WIN`, `M5N_DRAFTS`, `M5N_MTP_K`, `M5N_SWEEP`, `M5N_OLD` | – | the test program: verify windows, known drafts, MTP drafts, several runs, phase 1 kernels |
+| `M5N_PICK_TRACE=FILE` | – | the test program: card 0 writes each MoE layer's picks (for `tools/sim_cache*.py`) |
+
+Tried and left off (each keeps the bits; measured on 20 Dec, kept for later machines):
+
+| Variable | What it does | Why it is off |
+|---|---|---|
+| `M5N_PREFETCH=1` | the next MoE block's router on this block's streams, its predicted halves copied in a block ahead | demand misses halved (87.6 → 94.1 % hits), writing the same: the copies do not bound it |
+| `M5N_DEVCACHE=1` | the expert cache decided on the card (`k_cache_pick`, `k_cache_copy` reading the page-locked RAM through the mapping), no host between the router and the experts | 60.7 against 66.3 tok/s: the pick kernel (17 µs a layer) and two more launches lengthen the expert path each MoE block waits for |
+| `M5N_GRAPHS=1` | the one-token path as 37 CUDA graphs a card between the host's expert decisions and the attentions | +1.4 % on code, none at depth: with the CPU at its full clock the launches no longer bound writing |
+| `M5N_DN128=1` | the chunk's DOWN experts with 128-row tiles (twice the blocks) | 648 tok/s either way |
+| `M5N_BAL=1`, `M5N_PF_RES=1` | equal chunks; the chunk's resident experts first | slower (the last chunk warms the cache; the copies overlap less) |
+
+On the traces of `M5N_PICK_TRACE`, ARC beats the engine's LRU by 0.1–0.6 points of hit rate and LRU-2 loses; only Belady's
+optimum (the future known) would reach 94–96 %.
+
+## Host CPU clock
+
+The host thread of each card waits on its card between kernel launches and at each MoE block's router, so a powersave
+governor keeps its core near the floor. On our Xeon Bronze 3106 (1.7 GHz, no turbo) intel_pstate's floor (`min_perf_pct`
+47 = 0.8 GHz) gave 58.95 tok/s and the full clock 67.36 (1,024 tokens of code, the same tokens). `tools/cpu_clock_while_busy.py`
+raises `min_perf_pct` to 100 while a card works and puts the floor back after 60 s of rest (a systemd unit is in its header);
+`performance` as the governor does the same all the time.
 
 ## Files
 
 `src/m5n.cu` (loader, both cards, the token / chunk / window paths, serving), `src/m5n_kern.cuh` (one-token kernels),
 `src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_power.hpp` (read power, from
 `engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture encoder `m5n_vis.cpp`, tests), `tools/`
-(reference, comparison, sweeps), `bench/mb_gemm.cu` (cuBLAS FP32 / FP16 on a chunk's biggest GEMM).
+(reference, comparison, sweeps; `trace_gaps.py` and `trace_tokens.py` read `nvprof --print-gpu-trace --csv` files: a chunk
+read's idle gaps, the last tokens' timeline; `sim_cache*.py` replay a pick trace through cache policies;
+`cpu_clock_while_busy.py`), `bench/mb_gemm.cu` (cuBLAS FP32 / FP16 on a chunk's biggest GEMM).

@@ -54,7 +54,7 @@ Each row ran the same kinds of test:
 | 🆕 **`q4e`**, our own engine,<br>**one chat or four at once**<br>`bash engine-q4e/build.sh` | [**Qwen4-35B-A3B**](docs/Q4E.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active<br>4 chats at once: **220 tok/s** in all ¹ | **156.3** ¹ | **300 / 312** ¹ | **2,239** ¹<br>1,857 at 125 W | 768k | 64 GB | exact |
 | **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [Qwen4-35B-A3B](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>the split engine's build for it ⁴ | 151.5 | 272 / 281 | 1,718 | 768k | 64 GB | no lossy switch |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ² | 170.6 / 167.6 | 796 ² | 256k / 512k | small: the model is in VRAM | exact |
-| 🆕 **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 57-65 ⁶ | | 665 ⁶ | 128k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
+| 🆕 **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 66-70 ⁶ | | 665 ⁶ | 128k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
 | **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
 | | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
@@ -90,7 +90,8 @@ where the P100's are f16, so its bits are not the P100 build's. On four prompts 
 f16 expert kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`), two completions matched byte for byte and two differed
 only in the reasoning's wording with the same final answer; the first 16 tokens matched on all 12 prompts of a wider set.
 Details in [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).<br>
-⁶ On its own prompts at 125 W, not the shared tests above: writing code one token at a time (~50 through its server, 39-43
+⁶ On its own prompts at 125 W, not the shared tests above: writing code one token at a time with the host CPU at its full
+clock (55-59 under a powersave governor, see [Host CPU clock](engine-m5n/README.md#host-cpu-clock); 39-43
 after a 33,577-token prompt), a 4,198-token prompt read in chunks (a 33,577-token one ~600). ([Mistral 5 Nano](#-mistral-5-nano-an-engine-of-its-own))<br>
 ⁷ These builds read the prompt with f32 products where the P100 rounds f16 ones, so their answers are the P100's at rounding
 level, not bit for bit ([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52)).<br>
@@ -121,7 +122,7 @@ The engines come from four places:
   - It reads pictures.
   - A chat's next turn starts in under a second.
   - It runs on one card, or with several chats at once.
-- **Mistral 5 Nano** (preview) runs on `m5n`, our newest engine: its experts in RAM with a VRAM cache, 57-65 tok/s writing, ~600-665 tok/s reading.
+- **Mistral 5 Nano** (preview) runs on `m5n`, our newest engine: its experts in RAM with a VRAM cache, 66-70 tok/s writing, ~600-665 tok/s reading, pictures.
 
 ## 🚀 Quick start
 
@@ -503,7 +504,8 @@ bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
 Mistral AI's Mistral 5 Nano preview (95.2B parameters, 6.7B active, MXFP4 experts) runs on `m5n` (`engine-m5n/`), written
 from scratch for two P100: every layer on both cards, the 48 GB of experts in page-locked RAM with 40-46 % of them cached in
 VRAM. Its output matches llama.cpp within float error (prompt logits KL 0.0001-0.0016). On its own prompts at 125 W (not the
-shared tests above): **57-65 tok/s** writing one token at a time (39-43 after a 33,577-token prompt), a 4,198-token prompt read
+shared tests above): **66-70 tok/s** writing one token at a time with the host CPU at its full clock (55-59 under a
+powersave governor: [why](engine-m5n/README.md#host-cpu-clock); 39-43 after a 33,577-token prompt), a 4,198-token prompt read
 in chunks at **665 tok/s** and a 33,577-token one at **~600 tok/s**. Verify windows and the MTP head are exact but do not pay off on these cards yet, so they are off by
 default. Pictures work with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (~24 s for a 644×504 picture, then
 read like text; a later turn reuses it). [Guide](engine-m5n/README.md).
@@ -584,7 +586,7 @@ the expert cache settles (q4e takes up to four at once). What has and has not be
 | [docs/Q4E.md](docs/Q4E.md) | 🆕 **q4e**, our own engine and Qwen4-35B-A3B's default, for **one conversation at a time or four at once** (`engine-q4e/`), measured on one machine only: one chat writes 156 tok/s, edits code at 300 / 312 and reads 36k tokens at 2,239 tok/s (185 W while reading, 1,857 at 125 W); four chats share each window, each with its own drafts, the same answers as alone, 220 tok/s in all for four fresh answers, 285 for four code edits; 768k context, 64 GB of RAM |
 | [docs/QWEN4-35B.md](docs/QWEN4-35B.md) | Alibaba's Qwen4-35B-A3B on `strata-split-2`, the split engine built for its sizes (`MODEL=q35`, `setup.sh --engine split`), measured on one machine only: UD-Q4_K_XL with every expert on the cards, 151.5 tok/s writing, 1,718 tok/s reading, 768k context, 64 GB of RAM |
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~99 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
-| [engine-m5n/README.md](engine-m5n/README.md) | 🆕 Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 57-65 tok/s writing, ~600-665 tok/s reading in chunks, the experts in page-locked RAM with a VRAM cache, its own OpenAI-compatible server |
+| [engine-m5n/README.md](engine-m5n/README.md) | 🆕 Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 66-70 tok/s writing, ~600-665 tok/s reading in chunks, the experts in page-locked RAM with a VRAM cache, its own OpenAI-compatible server with pictures |
 | [docs/INKLING2-P5000.md](docs/INKLING2-P5000.md) | Inkling 2 Mini on one and two Quadro P5000 16 GB, a contributor's runs |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
@@ -597,6 +599,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 20 Dec 2026 | 🌀 **Mistral 5 Nano** reads pictures (the model's mmproj, encoded on the CPU by llama.cpp's mtmd) and writes 66-70 tok/s with the host CPU at its full clock: on a powersave governor its host threads sat at 0.8 GHz (59 tok/s); `engine-m5n/tools/cpu_clock_while_busy.py` raises the clock only while the cards work. Tried and left off, the same bits: expert prefetch, the expert cache decided on the card, CUDA graphs ([more](engine-m5n/README.md#switches)) |
 | 19 Dec 2026 | 🌀 **Mistral 5 Nano** on `m5n`, an engine of its own: 57-61 tok/s writing, 530 reading; later that night, with the same bits, 57-65 writing (2x at a 33k depth) and 665 reading ([more](#-mistral-5-nano-an-engine-of-its-own)) |
 | 19 Dec 2026 | 🧪 **q4e on two Tesla M40 24 GB** (`ARCH=sm_52`): Qwen4-35B-A3B at 89.7 tok/s writing, 787 reading ([more](#two-tesla-m40-24-gb)) |
 | 19 Dec 2026 | 🤝 **Quadro P5000 builds** of `strata-split-2`, q4e and `ink2` (mdh-technics, #57); `FNX_ROWS_K2560`, a faster decode kernel for Flash-Next's UD-Q4_K_XL, the same sums (Leachman-p100, #69); `--rope-scaling none` (ggppdk, #67) |

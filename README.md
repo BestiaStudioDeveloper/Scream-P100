@@ -97,10 +97,12 @@ after the long read (q4e 129-131). With its own batching four fresh answers at o
 Its first tokens match llama.cpp's to a median KL of 0.0013. `setup.sh --model qwen4_35b --engine split` sets it up
 ([docs/QWEN4-35B.md](docs/QWEN4-35B.md)).<br>
 ⁵ Measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM. The sm_61 build's expert rows and prompt GEMMs are f32
-where the P100's are f16, so its bits are not the P100 build's. On four prompts run against the same engine with the P100's
-f16 expert kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`), two completions matched byte for byte and two differed
-only in the reasoning's wording with the same final answer; the first 16 tokens matched on all 12 prompts of a wider set.
-Details in [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).<br>
+where the P100's are f16, so its sums and rounding are not bit-exact to the P100 build or to the f16 path (`FNX_P5000_PF=0
+FNX_P5000_ROWS=0`; the dense prompt GEMMs stay f32 on sm_61). On four prompts run against the same engine with the f16
+expert kernels forced on (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`), two completions matched byte for byte and two differed only in
+the reasoning's wording with the same final answer; the first 16 tokens matched on all 12 prompts of a wider set. The two
+switches are separate: `FNX_P5000_PF` is the prompt path, `FNX_P5000_ROWS` the decode path. Details in
+[docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).<br>
 ⁶ On its own prompts at 125 W, not the shared tests above: writing code one token at a time with the host CPU at its full
 clock (55-59 under a powersave governor, see [Host CPU clock](engine-m5n/README.md#host-cpu-clock); 39-43
 after a 33,577-token prompt), a 4,198-token prompt read in chunks (a 33,577-token one ~600). ([Mistral 5 Nano](#-mistral-5-nano-an-engine-of-its-own))<br>
@@ -439,7 +441,9 @@ The same `strata-split-2` sources also build for two **Quadro P5000 16 GB**: the
 `--p5000` selects sm_61 into `build-p5000/`; `setup.sh --p5000` writes the IQ3_S profile with `--lookup 3` and
 `FNX_READ_WINDOWS=32`, since on these cards a verify window over four rows costs more per token than it pays. The prompt
 path's experts and decode's expert rows have f32 kernels of their own (`engine/src/p5000_pf_gemm.cuh`,
-`engine/src/p5000_rows.cuh`); the P100's sm_60 kernels and their bits are untouched.
+`engine/src/p5000_rows.cuh`; separate switches `FNX_P5000_PF` and `FNX_P5000_ROWS`) that handle IQ2_XXS, IQ2_S, IQ3_XXS,
+IQ3_S, IQ4_NL, IQ4_XS, Q4_0, Q2_0, Q4_K, Q5_K and Q6_KH half blocks, with other types staying on the P100's f16 kernels
+(`FNX_P5000_LOG=1` names each fallback once); the P100's sm_60 kernels and their bits are untouched.
 
 ```bash
 CUDA=/path/to/cuda-12.4 bash build.sh --p5000
@@ -449,9 +453,11 @@ bash run.sh DATA
 
 On mdh-technics's P5000 server (180 W a card, 1733 MHz, the desktop using ~0.4 GiB of card 1): **46.9 tok/s** fresh
 writing, **58.9 / 60.9** on the Python / Markdown edits, **487 tok/s** reading 38,862 tokens and **44.4** writing after
-it, all at exact routing (`FNX_ROUTE_PRIOR=0`). Against the P100's f16 expert kernels (`FNX_P5000_ROWS=0 FNX_P5000_PF=0`)
-the same prompts: two of four completions matched byte for byte, and the other two differed only in the reasoning's wording
-with the same final answer (the first 16 tokens matched on all 12 prompts of a wider set). The cards' 288 GB/s and 20 SMs put
+it, all at exact routing (`FNX_ROUTE_PRIOR=0`). Against the same engine with the f16 expert kernels forced on
+(`FNX_P5000_ROWS=0 FNX_P5000_PF=0`) the same prompts: two of four completions matched byte for byte, and the other two
+differed only in the reasoning's wording with the same final answer (the first 16 tokens matched on all 12 prompts of a
+wider set); the f32 paths are not bit-exact to that f16 path (the dense prompt GEMMs stay f32 on sm_61 either way). The
+cards' 288 GB/s and 20 SMs put
 the long read at about 2.1x the P100's time, and edits and fresh writing at about 1.9x and 1.4x. CUDA 12.x is required
 (13 dropped sm_61), and the build does not mix with P100 (sm_60) or M40 (sm_52). Full measurements, switches and load
 times: [docs/GUIDE.md](docs/GUIDE.md#two-quadro-p5000-16-gb).

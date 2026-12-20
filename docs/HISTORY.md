@@ -105,6 +105,9 @@ The README's news in full, as they were written: the numbers are those of their 
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
 - **20 Dec 2026 (late evening):** 🔆 **Muse Glimmer 1.5 writes 48 tok/s, 🌀 Mistral 5 Nano 70-71.**
+  - **Nano up to 512k.** The model is trained for 1M; 128k was our choice, since each position takes ~13 KB on each card from
+    the expert slots. 256k leaves 31 % of the experts in VRAM, 512k 19 %. Through the server at 125 W a 223,936-token document
+    read in 552 s and a 459,080-token one in 27.6 min, both with two hidden facts found; writing at those depths 33 and 22 tok/s.
   - **Glimmer.** A writing token's attention ran its 16 query heads in one block a split. Up to ~14k positions there are only
     a few splits, so it took ~38 µs a layer, 2 ms a token. The heads now run in 4 groups of blocks (`MG_AHG`). Every query's
     operations and their order stay the same, so the bits do too. Writing at 125 W: 46.5 -> 48.05 tok/s short, 45.3 -> 46.5

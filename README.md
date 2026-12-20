@@ -65,7 +65,7 @@ Each row ran the same kinds of test:
 | **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [Qwen4-35B-A3B](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>the split engine's build for it ⁴ | 151.5 | 272 / 281 | 1,718 | 768k | 64 GB | no lossy switch |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ² | 170.6 / 167.6 | 796 ² | 256k / 512k | small: the model is in VRAM | exact |
 | 🆕 **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | 48 ⁹ | | 345 ⁹<br>399 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
-| **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 70-71 ⁶ | | 717 ⁶ | 128k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
+| **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 70-71 ⁶ | | 717 ⁶ | 512k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
 | **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
 | | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
@@ -661,6 +661,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 20 Dec 2026 | 🌀 **Mistral 5 Nano** up to a **512k** context (the model is trained for 1M): a 459,080-token document read in 27.6 min at 125 W with two hidden facts found, 22 tok/s writing at that depth ([more](engine-m5n/README.md#status-20-dec-2026-two-p100-at-125-w)) |
 | 20 Dec 2026 | 🔆 **Muse Glimmer 1.5** writes **48 tok/s** (46.5 at a 3.6k depth): writing's attention now runs the card's 16 query heads in 4 groups of blocks, the same bits. 🌀 **Mistral 5 Nano** writes **70-71 tok/s** with CUDA graphs on by default and its token table in RAM (no page faults on the model file between tokens), the same logits ([more](engine-m5n/README.md#switches)) |
 | 20 Dec 2026 | 🌀 **Mistral 5 Nano** reads prompts layer by layer: a group of 4 chunks goes through each layer before the next, so a layer's missing experts are copied once a group (and the next layer's while the other chunks run). From a cold expert cache 717 tok/s on a 4,198-token prompt (551 before) and 642 on a 33,577-token one (532), the same bits; card 1 on one bound thread adds 1-9 % to writing ([more](engine-m5n/README.md#switches)) |
 | 20 Dec 2026 | 🔆 **Muse Glimmer 1.5** on `mg`, an engine of its own, two days after the model came out: Meta's dense 30B at 47 tok/s writing and 345 reading (399 with the opt-in 185 W while reading), the full 1M context on the cards, a server that reads only what a turn adds ([more](#-muse-glimmer-15-an-engine-of-its-own)) |

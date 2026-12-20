@@ -12,7 +12,7 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
 | Writing | **70–71 tok/s** one token at a time (code, 128 tokens) with the host CPU at its full clock (66–70 before CUDA graphs and the token table in RAM, 20 Dec evening), 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
 | Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 673 (533 chunk by chunk). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
-| Context | 128k tested (K/V: 10 KB a position on each card) |
+| Context | up to **512k** tested; the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: 128k leaves 36 % of the experts in VRAM, 256k 31 %, 512k 19 %. Through the server at 125 W: a 223,936-token document read in 552 s (406 tok/s) and a 459,080-token one in 27.6 min (277 tok/s), both with two facts hidden at 5 % and 60 % found; writing at those depths 33 and 22 tok/s. Long reads are bound by the indexer, which scores every earlier position (quadratic). 1M would need the K/V split across the cards |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
 | Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
 
@@ -86,7 +86,7 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 ## Run
 
 ```bash
-# an OpenAI-compatible server on :8080 (loads in ~2 minutes)
+# an OpenAI-compatible server on :8080 (loads in ~2 minutes; -c up to 524288 works, with fewer experts in VRAM)
 PY=python3 bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
     --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 131072 \
     --mmproj /data/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf      # (optional: pictures)

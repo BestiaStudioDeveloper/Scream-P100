@@ -4,7 +4,7 @@
 
 **Big MoE and dense models on two retired Tesla P100s. Loud fans, fast tokens.**
 
-[![Scream P100 on two Tesla P100 16 GB, seven models on six engines: Qwen4-35B-A3B on q4e, our own engine, at 156 tok/s writing, 300-312 on code edits and 1,857 reading a 36k prompt (2,239 with the opt-in 185 W while reading), or four chats at once at 220 tok/s; Inkling 2 Mini at 99 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2; Muse Glimmer 1.5 30B at 47 and 345 (399 with the opt-in 185 W while reading) with 1M context on its own engine; Mistral 5 Nano at 66-70 and 717 on its own engine; Qwen4 on two Tesla M40, and contributors' P40, P5000 and MI25 builds](docs/scream-p100-1220.jpg)](#-engines-and-models-at-a-glance)
+[![Scream P100 on two Tesla P100 16 GB, seven models on six engines: Qwen4-35B-A3B on q4e, our own engine, at 156 tok/s writing, 300-312 on code edits and 1,857 reading a 36k prompt (2,239 with the opt-in 185 W while reading), or four chats at once at 220 tok/s; Inkling 2 Mini at 99 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2; Muse Glimmer 1.5 30B at 48 and 345 (399 with the opt-in 185 W while reading) with 1M context on its own engine; Mistral 5 Nano at 70-71 and 717 on its own engine; Qwen4 on two Tesla M40, and contributors' P40, P5000 and MI25 builds](docs/scream-p100-1220.jpg)](#-engines-and-models-at-a-glance)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Tesla P100](https://img.shields.io/badge/GPU-2%C3%97%20Tesla%20P100%2016%20GB-76b900?logo=nvidia&logoColor=white)
@@ -64,8 +64,8 @@ Each row ran the same kinds of test:
 | 🆕 **`q4e`**, our own engine,<br>**one chat or four at once**<br>`bash engine-q4e/build.sh` | [**Qwen4-35B-A3B**](docs/Q4E.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active<br>4 chats at once: **220 tok/s** in all ¹ | **156.3** ¹ | **300 / 312** ¹ | **1,857** ¹<br>2,239 with `Q4E_READ_POWER=185` | 768k | 64 GB | exact |
 | **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [Qwen4-35B-A3B](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>the split engine's build for it ⁴ | 151.5 | 272 / 281 | 1,718 | 768k | 64 GB | no lossy switch |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ² | 170.6 / 167.6 | 796 ² | 256k / 512k | small: the model is in VRAM | exact |
-| 🆕 **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | 47 ⁹ | | 345 ⁹<br>399 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
-| **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 66-70 ⁶ | | 717 ⁶ | 128k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
+| 🆕 **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | 48 ⁹ | | 345 ⁹<br>399 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
+| **`m5n`**, our own engine<br>`engine-m5n/` | [**Mistral 5 Nano**](engine-m5n/README.md) · MXFP4 (preview)<br>Mistral AI, 95.2B MoE, 6.7B active | 70-71 ⁶ | | 717 ⁶ | 128k | ~52 GB free | KL 0.0001-0.0016 against llama.cpp |
 | **`strata-split-2`**<br>`bash build.sh` | [**Qwen3.8-Flash-Next 125B**](#-models) · IQ3_S<br>ISTA-DASLab GSQ-RCO | 66.5 | 110.7 / 115.8 | 1,012 | 512k | 96 GB, or 64 GB at 256k | exact |
 | | Qwen3.8-Flash-Next 125B · UD-Q4_K_XL<br>Unsloth | 55.5 | 67.6 / 71.5 | 958 | 512k | 96 GB, or 64 GB | exact |
 | | ⚠️ Qwen3.8-Flash-Next 125B · **fast** UD-Q4_K_XL<br>the Coder's experts, for code and English | 73.9 | 125.1 / 126.4 | 1,007 | 512k | 96 GB, or 32 GB | lossy |
@@ -109,7 +109,7 @@ after a 33,577-token prompt), a 4,198-token prompt read layer by layer in chunks
 ⁷ These builds read the prompt with f32 products where the P100 rounds f16 ones, so their answers are the P100's at rounding
 level, not bit for bit ([docs/Q4E.md](docs/Q4E.md#two-tesla-m40-24-gb-sm_52)).<br>
 ⁸ A cold 12k prompt, the contributor's own measure on their four-slot 384k config ([docs/Q4E.md](docs/Q4E.md#tesla-p40-sm_61-24-gb-cards)).<br>
-⁹ On its own prompts at 125 W, not the shared tests above, one token at a time: writing 47 tok/s (45 after 3.6k tokens), and a
+⁹ On its own prompts at 125 W, not the shared tests above, one token at a time: writing 48 tok/s (46.5 after 3.6k tokens), and a
 3,635-token prompt read in chunks of 1024 at 345 (321 at 32.7k; 399 / 373 with the opt-in `MG_READ_POWER=185`).
 The model is dense, so every token runs all 30B weights and reading is compute-bound: the product runs at cuBLAS HGEMM's speed
 on this card. ([Muse Glimmer 1.5](#-muse-glimmer-15-an-engine-of-its-own))
@@ -142,9 +142,9 @@ The engines come from these places:
   - It runs on one card, or with several chats at once.
 - **Muse Glimmer 1.5** runs on `mg`, our newest engine.
   - Meta's dense 30B sits in VRAM, and the full **1M-token context** fits on the cards.
-  - It writes 47 tok/s and reads 345 (399 with the opt-in 185 W while reading).
+  - It writes 48 tok/s and reads 345 (399 with the opt-in 185 W while reading).
   - A chat's next turn reads only what is new.
-- **Mistral 5 Nano** (preview) runs on `m5n`: its experts in RAM with a VRAM cache, 66-70 tok/s writing, 642-717 tok/s reading from a cold expert cache, pictures.
+- **Mistral 5 Nano** (preview) runs on `m5n`: its experts in RAM with a VRAM cache, 70-71 tok/s writing, 642-717 tok/s reading from a cold expert cache, pictures.
 
 ## 🚀 Quick start
 
@@ -307,7 +307,7 @@ Every number, including deep contexts, conversation reads and pictures, is in th
 | ⚠️ **Fast UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | ⚠️ lossy | `build.sh --32g`, then `setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32` | none | The fast profile on a 32 GB machine, with an engine of its own (`build-32g/`; the other profiles' engine is not touched): no expert pinned in RAM, the ones the cards do not hold come from the model files through a 17 GiB RAM tier. About as fast as with 96 GB when writing, reads 17 % slower; 45 of 45 functions, 16 of 16 English questions. Pins 19.6 GiB. 1.4x the Coder profile's fresh writing on 32 GB, 1.7-1.9x its code edits. [Details](docs/GUIDE.md#32-gb-of-ram). |
 
 | 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | exact; KL 0.001 against llama.cpp | `bash engine-q4e/build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on q4e, our own engine. Every expert fits on the cards: 156 tok/s writing, 300-312 on edits, 1,857 reading a 36k prompt (2,239 with the opt-in `Q4E_READ_POWER=185`), one chat at a time or four at once. Also UD-Q3_K_XL, UD-Q5_K_XL and an abliterated UD-Q4_K_XL (`--quant`). Pictures, with the encoder on the CPU. [Details](docs/Q4E.md); on `strata-split-2`: [docs/QWEN4-35B.md](docs/QWEN4-35B.md). |
-| 🆕 [Meta **Muse Glimmer 1.5 30B** Q4_K](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | small: the model is in VRAM | **1M** | KL 0.0009-0.003 against llama.cpp | `bash engine-mg/build.sh`, then `engine-mg/serve/run_server.sh --model ... -c 262144` (up to 1048576) | 16 GB | A dense 30B (INT4 weights stored losslessly as Q4_K) on `mg`, our own engine: 47 tok/s writing, 345 reading (399 with the opt-in 185 W while reading), the full 1M context on the cards. Its own server keeps the conversation and reads only what a turn adds; tool calls. No pictures yet. [Guide](engine-mg/README.md). |
+| 🆕 [Meta **Muse Glimmer 1.5 30B** Q4_K](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | small: the model is in VRAM | **1M** | KL 0.0009-0.003 against llama.cpp | `bash engine-mg/build.sh`, then `engine-mg/serve/run_server.sh --model ... -c 262144` (up to 1048576) | 16 GB | A dense 30B (INT4 weights stored losslessly as Q4_K) on `mg`, our own engine: 48 tok/s writing, 345 reading (399 with the opt-in 185 W while reading), the full 1M context on the cards. Its own server keeps the conversation and reads only what a turn adds; tool calls. No pictures yet. [Guide](engine-mg/README.md). |
 
 ³ 28.8 GB of it is the IQ3_S's second shard: point `--models` at the IQ3_S folder to share it.
 
@@ -528,7 +528,7 @@ bash engine-inkling2/run.sh /data/inkling2 256k   # or 512k
 
 ## 🔆 Muse Glimmer 1.5: an engine of its own
 
-[![Muse Glimmer 1.5 on two Tesla P100: 47 tok/s writing, 345 reading a 3.6k prompt (399 with the opt-in 185 W, 321 at 32.7k), the full 1M context on the cards, a next question on a 4k document in 7 s with 3,800 tokens reused; KL 0.0009-0.003 against llama.cpp](docs/glimmer-1220.jpg)](engine-mg/README.md)
+[![Muse Glimmer 1.5 on two Tesla P100: 48 tok/s writing, 345 reading a 3.6k prompt (399 with the opt-in 185 W, 321 at 32.7k), the full 1M context on the cards, a next question on a 4k document in 7 s with 3,800 tokens reused; KL 0.0009-0.003 against llama.cpp](docs/glimmer-1220.jpg)](engine-mg/README.md)
 
 > ⚠️ **Measured on one machine only.** Written on 20 Dec 2026, two days after the model came out. Reports are welcome.
 
@@ -540,7 +540,7 @@ Meta's **Muse Glimmer 1.5** runs on `mg` (`engine-mg/`), an engine we wrote from
   the partials meet card to card. The whole model sits in VRAM (7.2 GiB a card).
 - **The context:** the 39 window layers keep a ring of rows, and only the 13 global layers keep every position. The full
   **1,048,576-token context** therefore fits on the cards (13.66 GiB a card, f16 K/V).
-- **Speed:** at 125 W (the cards' own limit here) it writes **47 tok/s** (45 after 3.6k tokens) and reads a 3,635-token prompt
+- **Speed:** at 125 W (the cards' own limit here) it writes **48 tok/s** (46.5 after 3.6k tokens) and reads a 3,635-token prompt
   at **345 tok/s** (321 at 32.7k). With the opt-in `MG_READ_POWER=185:1024`, which raises the limit to 185 W only while it
   reads, it reads at **399** (373 at 32.7k).
 - **Why reading stops there:** a dense 30B costs ~25 GFLOP a card a token, and our reading product already runs at cuBLAS HGEMM's
@@ -564,7 +564,7 @@ engine-mg/serve/run_server.sh --model Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --alia
 Mistral AI's Mistral 5 Nano preview (95.2B parameters, 6.7B active, MXFP4 experts) runs on `m5n` (`engine-m5n/`), written
 from scratch for two P100: every layer on both cards, the 48 GB of experts in page-locked RAM with 40-46 % of them cached in
 VRAM. Its output matches llama.cpp within float error (prompt logits KL 0.0001-0.0016). On its own prompts at 125 W (not the
-shared tests above): **66-70 tok/s** writing one token at a time with the host CPU at its full clock (55-59 under a
+shared tests above): **70-71 tok/s** writing one token at a time with the host CPU at its full clock (55-59 under a
 powersave governor: [why](engine-m5n/README.md#host-cpu-clock); 39-43 after a 33,577-token prompt), a 4,198-token prompt read
 layer by layer at **717 tok/s** and a 33,577-token one at **642 tok/s**, both from a cold expert cache (a group of 4 chunks goes
 through each layer before the next, so a layer's missing experts cross PCIe once a group: [how](engine-m5n/README.md#how-it-works)). Verify windows and the MTP head are exact but do not pay off on these cards yet, so they are off by
@@ -647,8 +647,8 @@ the expert cache settles (q4e takes up to four at once). What has and has not be
 | [docs/Q4E.md](docs/Q4E.md) | 🆕 **q4e**, our own engine and Qwen4-35B-A3B's default, for **one conversation at a time or four at once** (`engine-q4e/`), measured on one machine only: one chat writes 156 tok/s, edits code at 300 / 312 and reads 36k tokens at 1,857 tok/s (2,239 with the opt-in 185 W while reading); four chats share each window, each with its own drafts, the same answers as alone, 220 tok/s in all for four fresh answers, 285 for four code edits; 768k context, 64 GB of RAM |
 | [docs/QWEN4-35B.md](docs/QWEN4-35B.md) | Alibaba's Qwen4-35B-A3B on `strata-split-2`, the split engine built for its sizes (`MODEL=q35`, `setup.sh --engine split`), measured on one machine only: UD-Q4_K_XL with every expert on the cards, 151.5 tok/s writing, 1,718 tok/s reading, 768k context, 64 GB of RAM |
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~99 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
-| [engine-mg/README.md](engine-mg/README.md) | 🆕 Meta's **Muse Glimmer 1.5** (dense 30B) on `mg`, our own engine, measured on one machine only: 47 tok/s writing, 345 tok/s reading (399 with the opt-in 185 W while reading), the full 1M context on the cards, an OpenAI-compatible server that reads only what a turn adds, tool calls |
-| [engine-m5n/README.md](engine-m5n/README.md) | Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 66-70 tok/s writing, 642-717 tok/s reading layer by layer from a cold expert cache, the experts in page-locked RAM with a VRAM cache, its own OpenAI-compatible server with pictures |
+| [engine-mg/README.md](engine-mg/README.md) | 🆕 Meta's **Muse Glimmer 1.5** (dense 30B) on `mg`, our own engine, measured on one machine only: 48 tok/s writing, 345 tok/s reading (399 with the opt-in 185 W while reading), the full 1M context on the cards, an OpenAI-compatible server that reads only what a turn adds, tool calls |
+| [engine-m5n/README.md](engine-m5n/README.md) | Mistral AI's **Mistral 5 Nano** (preview) on `m5n`, our own engine, measured on one machine only: 70-71 tok/s writing, 642-717 tok/s reading layer by layer from a cold expert cache, the experts in page-locked RAM with a VRAM cache, its own OpenAI-compatible server with pictures |
 | [docs/INKLING2-P5000.md](docs/INKLING2-P5000.md) | Inkling 2 Mini on one and two Quadro P5000 16 GB, a contributor's runs |
 | [Branch `hy4-test`](https://github.com/Megla123/Scream-P100/blob/hy4-test/docs/HY4.md) | ⚠️ **Test build** for Tencent Hy4 flash on the same two P100, an engine of its own, measured on one machine only: IQ3_XXS, 64k, 96 GB of RAM, 337 / 442 tok/s reading (`engine-hy4/`) |
 | [NOTICE.md](NOTICE.md) · [docs/PROVENANCE.md](docs/PROVENANCE.md) · [docs/upstream-v0.2.10.diff](docs/upstream-v0.2.10.diff) | What is ours and what is Strata's, file by file and line by line |
@@ -661,6 +661,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 20 Dec 2026 | 🔆 **Muse Glimmer 1.5** writes **48 tok/s** (46.5 at a 3.6k depth): writing's attention now runs the card's 16 query heads in 4 groups of blocks, the same bits. 🌀 **Mistral 5 Nano** writes **70-71 tok/s** with CUDA graphs on by default and its token table in RAM (no page faults on the model file between tokens), the same logits ([more](engine-m5n/README.md#switches)) |
 | 20 Dec 2026 | 🌀 **Mistral 5 Nano** reads prompts layer by layer: a group of 4 chunks goes through each layer before the next, so a layer's missing experts are copied once a group (and the next layer's while the other chunks run). From a cold expert cache 717 tok/s on a 4,198-token prompt (551 before) and 642 on a 33,577-token one (532), the same bits; card 1 on one bound thread adds 1-9 % to writing ([more](engine-m5n/README.md#switches)) |
 | 20 Dec 2026 | 🔆 **Muse Glimmer 1.5** on `mg`, an engine of its own, two days after the model came out: Meta's dense 30B at 47 tok/s writing and 345 reading (399 with the opt-in 185 W while reading), the full 1M context on the cards, a server that reads only what a turn adds ([more](#-muse-glimmer-15-an-engine-of-its-own)) |
 | 20 Dec 2026 | 🌀 **Mistral 5 Nano** reads pictures (the model's mmproj, encoded on the CPU by llama.cpp's mtmd) and writes 66-70 tok/s with the host CPU at its full clock: on a powersave governor its host threads sat at 0.8 GHz (59 tok/s); `engine-m5n/tools/cpu_clock_while_busy.py` raises the clock only while the cards work. Tried and left off, the same bits: expert prefetch, the expert cache decided on the card, CUDA graphs ([more](engine-m5n/README.md#switches)) |

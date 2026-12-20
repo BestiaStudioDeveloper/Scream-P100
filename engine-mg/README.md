@@ -10,12 +10,14 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 
 | | 125 W (the cards' own limit here) | 185 W (opt-in `MG_READ_POWER`) |
 |---|---|---|
-| writing, short context | **47 tok/s** | 49.3 tok/s |
-| writing after 3.6k tokens | 45.1 tok/s | 47.7 tok/s |
+| writing, short context | **48 tok/s** | 49.3 tok/s ¹ |
+| writing after 3.6k tokens | 46.5 tok/s | 47.7 tok/s ¹ |
 | reading 3,635 tokens (chunks of 1024) | **345 tok/s** | 399 tok/s |
 | reading 32,715 tokens | 321 tok/s | 373 tok/s |
 | through the server: a 3,758-token document | | 401 tok/s (with `MG_READ_POWER=185:1024`) |
 | through the server: the next question on it | | 3,800 tokens reused, 214 read, answer in 7 s |
+
+¹ Measured before the writing attention was split into head groups (20 Dec evening: 125 W 46.5 -> 48.05 short, 45.3 -> 46.5 at 3.6k, the same bits).
 
 - **Context:** the full 1,048,576 tokens fit (13.66 GiB a card, f16 K/V). The 39 sliding-window layers keep a ring of window +
   chunk rows; only the 13 global layers keep every position.
@@ -63,8 +65,9 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
     which cost 20-25 %.
   - DT 1 puts the nibble byte under 0x43 with one byte_perm (128 + q), sums (128 + q) x, and takes 128 sum(x) off at the end.
 - **`k_qk`**: the q/k norms, RoPE (on the window layers only), and the K/V rows.
-- **`k_attn_part` / `k_attn_comb`**: split attention for writing, with an online softmax. Splits are 128 positions; all 16 query
-  heads of a card run at once.
+- **`k_attn_part` / `k_attn_comb`**: split attention for writing, with an online softmax. Splits are 128 positions, and the card's
+  16 query heads run in 4 groups of 4, a group a block (a split's K rows are read once a group). Below ~14k positions a token has
+  only a few splits, so the groups put 4x the blocks to work; each query's operations and their order stay the same.
 - **`k_fa`**: causal attention for reading, FlashAttention style in HFMA2.
   - A block takes 4 tokens x 16 heads = 64 query rows (one KV head: GQA) over tiles of 32 positions, with the online softmax in f32.
   - The next tile's K / V rows load while the current tile is used.
@@ -136,6 +139,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_MV_QKVG`, `MG_MV_O`, `MG_MV_GU`, `MG_MV_D`, `MG_MV_HEAD=warps,rows,dot` | 8,4,2 / 16,4,2 / 32,4,2 / 16,4,2 / 8,4,2 | the mat-vec tiles and dot |
 | `MG_DOT=0\|1\|2` | per matrix | one dot for all. `MG_DOT=1` (f32) is 40.7 tok/s with the f16 tiles; the best f32 tiles (16,2 / 8,4 / 32,4 / 32,4 / 32,8) give 42.75 |
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
+| `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
+| `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
 | `MG_GEMM=0..5` | 4 | tile shapes for reading (0-3 are q4e's) |
 
 Tried and left off:

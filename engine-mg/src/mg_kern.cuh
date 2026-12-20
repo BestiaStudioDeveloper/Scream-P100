@@ -359,16 +359,20 @@ __global__ void __launch_bounds__(128) k_qk(float* __restrict__ qkvg, int stride
 // (window > 0) or 0. Scores: thread i takes position i of the tile, its K row once for all TQ x 16 queries; values: thread d takes
 // dimension d. Writes per (token, split, head): m, l, acc[128] at part + ((t S + z) 16 + h) 130.
 constexpr int AT = 128, APART = 2 + HD;
-template <int TQ>
+// HG (20 Dec evening): the card's 16 heads in HG groups of HPB = 16 / HG, a group a block (blockIdx.z): each query's scores, softmax
+// and value sums are the same operations in the same order as with all 16 in one block (only which block runs them changes), so
+// the same bits; one token's attention then runs on S * HG blocks instead of S (S is 1 up to 128 positions)
+template <int TQ, int HG = 1>
 __global__ void __launch_bounds__(AT) k_attn_part(const float* __restrict__ qkvg, int stride, int T, const __half* __restrict__ Kc,
                                                   const __half* __restrict__ Vc, int cap, int pos0, int window, int S, float scale,
                                                   float* __restrict__ part, const int* __restrict__ dtok) {
-    constexpr int NQ = TQ * QHC, ES = NQ + 4;
-    __shared__ __align__(16) float qs[NQ * HD];   // [query j = tq * 16 + h][d]
+    constexpr int HPB = QHC / HG, NQ = TQ * HPB, ES = NQ + 4;
+    static_assert(QHC % HG == 0 && NQ % 4 == 0, "whole head groups, queries in fours");
+    __shared__ __align__(16) float qs[NQ * HD];   // [query j = tq * HPB + hh][d]
     __shared__ __align__(16) float es[AT * ES];   // [position][query], rows of NQ + 4
     __shared__ float ms[NQ], ls[NQ], cs[NQ];
     if (dtok) pos0 = dtok[0];
-    const int tid = threadIdx.x, t0 = blockIdx.y * TQ, z = blockIdx.x;
+    const int tid = threadIdx.x, t0 = blockIdx.y * TQ, z = blockIdx.x, h0 = blockIdx.z * HPB;
     const int nq = min(TQ, T - t0);
     // the block's positions: the union of its tokens' ranges, split z of S
     const int posa = pos0 + t0, posb = pos0 + t0 + nq - 1;
@@ -376,14 +380,14 @@ __global__ void __launch_bounds__(AT) k_attn_part(const float* __restrict__ qkvg
     const int chunk = ((span + S - 1) / S + AT - 1) / AT * AT;
     const int p0 = lo + z * chunk, p1 = min(posb, p0 + chunk - 1);
     if (p0 > p1) {   // an empty split: m = -inf, l = 0 (the join skips it) and nothing staged
-        if (tid < NQ && tid / QHC < nq) {
-            float* o = part + ((size_t) ((t0 + tid / QHC) * S + z) * QHC + tid % QHC) * APART;
+        if (tid < NQ && tid / HPB < nq) {
+            float* o = part + ((size_t) ((t0 + tid / HPB) * S + z) * QHC + h0 + tid % HPB) * APART;
             o[0] = -INFINITY, o[1] = 0.f;
         }
         return;
     }
     for (int i = tid; i < NQ * HD; i += AT) {
-        const int j = i / HD, d = i % HD, tq = j / QHC, h = j % QHC;
+        const int j = i / HD, d = i % HD, tq = j / HPB, h = h0 + j % HPB;
         qs[i] = tq < nq ? qkvg[(size_t) (t0 + tq) * stride + h * HD + d] * scale : 0.f;
     }
     if (tid < NQ) ms[tid] = -INFINITY, ls[tid] = 0.f;
@@ -423,7 +427,7 @@ __global__ void __launch_bounds__(AT) k_attn_part(const float* __restrict__ qkvg
                 float v4[4];
 #pragma unroll
                 for (int u = 0; u < 4; ++u) {
-                    const int tq = (j + u) / QHC, pt = pos0 + t0 + tq;
+                    const int tq = (j + u) / HPB, pt = pos0 + t0 + tq;
                     const bool ok = p <= p1 && tq < nq && p <= pt && (window <= 0 || p > pt - window);
                     v4[u] = ok ? s[j + u] : -INFINITY;
                 }
@@ -474,7 +478,7 @@ __global__ void __launch_bounds__(AT) k_attn_part(const float* __restrict__ qkvg
         __syncthreads();
     }
     for (int j = 0; j < NQ; ++j) {
-        const int tq = j / QHC, h = j % QHC;
+        const int tq = j / HPB, h = h0 + j % HPB;
         if (tq >= nq) break;
         float* o = part + ((size_t) ((t0 + tq) * S + z) * QHC + h) * APART;
         if (tid == 0) o[0] = ms[j], o[1] = ls[j];

@@ -10,8 +10,8 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | | |
 |---|---|
 | Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
-| Writing | **66–70 tok/s** one token at a time (code) with the host CPU at its full clock, 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
-| Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 632 (533). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
+| Writing | **70–71 tok/s** one token at a time (code, 128 tokens) with the host CPU at its full clock (66–70 before CUDA graphs and the token table in RAM, 20 Dec evening), 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
+| Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 673 (533 chunk by chunk). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
 | Context | 128k tested (K/V: 10 KB a position on each card) |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
 | Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
@@ -121,6 +121,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | `M5N_CHUNK` | 0 (test program), 2048 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
 | `M5N_LM`, `M5N_LM_PF` | 4, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits); the next block's experts copied while the group's other chunks run (0: off) |
 | `M5N_POOL` | 1 | card 1's work on one thread bound to its NUMA node once (0: a new thread a token, as before; writing 1–9 % slower, the same logits) |
+| `M5N_GRAPHS`, `M5N_EMB_RAM` | 1, 1 | the one-token path as CUDA graphs a card between the host's expert decisions and the attentions (+1.9 %; 0: launched one by one); the token table (1.6 GB) copied out of the model file's mapping at load, so a new token's row is no page fault between two tokens (0.69 -> 0.13 ms of idle cards a token; writing 69.5 with jitter -> 70.7 steady) |
 | `M5N_READ_POWER` | off (the engine and `run_server.sh` leave the power limits as you set them) | opt-in, e.g. `185:2048`: the cards' power limit while a long prompt is read (`sudo -n nvidia-smi -pl`) |
 | `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
 | `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
@@ -138,9 +139,8 @@ Tried and left off (each keeps the bits; measured on 20 Dec, kept for later mach
 
 | Variable | What it does | Why it is off |
 |---|---|---|
-| `M5N_PREFETCH=1` | the next MoE block's router on this block's streams, its predicted halves copied in a block ahead | demand misses halved (87.6 → 94.1 % hits), writing the same: the copies do not bound it |
+| `M5N_PREFETCH=1` | the next MoE block's router on this block's streams, its predicted halves copied in a block ahead | demand misses halved (87.6 → 94.1 % hits), writing the same: the copies do not bound it. Again on 20 Dec evening at full CPU clock: 96.5 % hits, 68.6 against 69.9 tok/s (the extra router work costs more than the misses it saves) |
 | `M5N_DEVCACHE=1` | the expert cache decided on the card (`k_cache_pick`, `k_cache_copy` reading the page-locked RAM through the mapping), no host between the router and the experts | 60.7 against 66.3 tok/s: the pick kernel (17 µs a layer) and two more launches lengthen the expert path each MoE block waits for |
-| `M5N_GRAPHS=1` | the one-token path as 37 CUDA graphs a card between the host's expert decisions and the attentions | +1.4 % on code, none at depth: with the CPU at its full clock the launches no longer bound writing |
 | `M5N_DN128=1` | the chunk's DOWN experts with 128-row tiles (twice the blocks) | 648 tok/s either way |
 | `M5N_BAL=1`, `M5N_PF_RES=1` | equal chunks; the chunk's resident experts first | slower (the last chunk warms the cache; the copies overlap less) |
 | `M5N_MVU=8/12/16`, `M5N_MVB=64/128` | writing: the short matrix x vector products unrolled deeper, or in smaller blocks | within the noise (±1 %) |

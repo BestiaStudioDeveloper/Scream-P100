@@ -900,7 +900,7 @@ struct Engine {
     // and each attention a part ends and the next begins), then each token launches the parts in order with the attention (it
     // depends on pos) and the host's experts between them: ~40 graph launches instead of ~500 kernel launches. The same kernels
     // and arguments: the same bits.
-    int graphs = 0;
+    int graphs = 1;   // (20 Dec evening: on by default, writing +1.9 %, the same logits; M5N_GRAPHS=0 off)
     bool graph_ok() const { return graphs && ovl && !devcache && !prefetch && !dump_layers && !g_trace; }
     // an event of the part being captured that the host or another stream waits for out of the graph (an external event node)
     void rec(Card& K, cudaEvent_t e, cudaStream_t s) {
@@ -2165,6 +2165,12 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
         if (efl[il] > 0) M.moe_blocks.push_back(il);
     M.nmoe = (int) M.moe_blocks.size();
     M.emb = (const uint16_t*) M.g.t("token_embd.weight").data;
+    if (!env("M5N_EMB_RAM") || atoi(env("M5N_EMB_RAM")) != 0) {   // 20 Dec evening: the token table (1.6 GB) copied out of the mapping once, so a
+        // new token's row is no page fault on the model file between two tokens (the cards waited ~0.7 ms a token); M5N_EMB_RAM=0: the mapping
+        static std::vector<uint16_t> emb_ram;
+        emb_ram.assign(M.emb, M.emb + (size_t) VOCAB * N);
+        M.emb = emb_ram.data();
+    }
     std::fprintf(stderr, "m5n: %d blocks, %d MoE, ctx %d, eps %g / %g, scale %.3f\n", M.nb, M.nmoe, ctx, M.eps_rms, M.eps_ln, M.wscale);
 
     // the exchange (mapped, portable)

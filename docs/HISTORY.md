@@ -104,6 +104,17 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **20 Dec 2026 (late evening):** 🔆 **Muse Glimmer 1.5 writes 48 tok/s, 🌀 Mistral 5 Nano 70-71.**
+  - **Glimmer.** A writing token's attention ran its 16 query heads in one block a split. Up to ~14k positions there are only
+    a few splits, so it took ~38 µs a layer, 2 ms a token. The heads now run in 4 groups of blocks (`MG_AHG`). Every query's
+    operations and their order stay the same, so the bits do too. Writing at 125 W: 46.5 -> 48.05 tok/s short, 45.3 -> 46.5
+    at a 3.6k depth. Card 1 also runs on one thread for the whole run now (+0.6 %).
+  - **Nano.** CUDA graphs are on by default (+1.9 %, the same logits). The 1.6 GB token table is copied out of the model
+    file's mapping at load: a new token's row had been a page fault between two tokens (the cards waited 0.69 ms a token,
+    now 0.13). Writing at 125 W went from 69.5 (jittery) to 70.7 tok/s (steady), and a 16,951-token document now reads at
+    673 tok/s through the server.
+  - **Measured again and left off.** Nano's expert prefetch: 96.5 % hits, but 68.6 against 69.9 tok/s. Nano's short
+    mat-vecs with other rows a warp, unroll or block size: within ±1 %. Glimmer's smaller q|k|v|g and o tiles: slower.
 - **20 Dec 2026 (evening):** 🌀 **Mistral 5 Nano reads prompts layer by layer.**
   - **Why.** A chunk of 2,048 tokens picks nearly every expert of a layer. Reading chunk after chunk, ~70 % of all expert
     halves crossed PCIe again for every chunk.

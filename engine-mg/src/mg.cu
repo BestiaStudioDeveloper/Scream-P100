@@ -26,6 +26,8 @@
 #include <stdexcept>
 #include <string>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <functional>
 #include <thread>
 #include <vector>
@@ -282,6 +284,62 @@ static void setup_xch(Model& M) {
     std::fprintf(stderr, "mg: exchange %s\n", p2p ? "card to card (P2P)" : "through mapped host memory");
 }
 
+// 20 Dec (evening, from engine-m5n): card 1's work on one thread that lives as long as the program instead of a new thread a
+// token. The caller runs card 0. The worker spins ~20 ms for the next job, then sleeps. MG_POOL=0: a new thread a call.
+struct CardPool {
+    std::thread th;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::atomic<int> state{0};   // 0 idle, 1 a job posted, 2 done
+    const std::function<void(int)>* job = nullptr;
+    bool quit = false, on = true, started = false;
+    CardPool() { on = !(std::getenv("MG_POOL") && std::atoi(std::getenv("MG_POOL")) == 0); }
+    void loop() {
+        for (;;) {
+            for (int spins = 0; state.load(std::memory_order_acquire) != 1;) {
+                if (++spins < 150000) {
+                    __builtin_ia32_pause();
+                    continue;
+                }
+                std::unique_lock<std::mutex> l(mu);
+                cv.wait(l, [&] { return state.load(std::memory_order_acquire) == 1 || quit; });
+                if (quit) return;
+            }
+            (*job)(1);
+            state.store(2, std::memory_order_release);
+        }
+    }
+    // f(1) on the worker and f(0) here; back when both are done
+    void both(const std::function<void(int)>& f) {
+        if (!on) {
+            std::thread t1([&]() { f(1); });
+            f(0);
+            t1.join();
+            return;
+        }
+        if (!started) th = std::thread([this]() { loop(); }), started = true;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            job = &f;
+            state.store(1, std::memory_order_release);
+        }
+        cv.notify_one();
+        f(0);
+        while (state.load(std::memory_order_acquire) != 2) __builtin_ia32_pause();
+        state.store(0, std::memory_order_relaxed);
+    }
+    ~CardPool() {
+        if (!started) return;
+        {
+            std::lock_guard<std::mutex> l(mu);
+            quit = true;
+        }
+        cv.notify_one();
+        th.join();
+    }
+};
+static CardPool g_pool;
+
 struct Engine {
     Model& M;
     float* hemb = nullptr;   // page-locked: the chunk's embeddings
@@ -357,7 +415,9 @@ struct Engine {
         const int lo = window > 0 ? std::max(0, pos0 - window + 1) : 0, span = pos0 + T - lo;
         if (T == 1) {
             const int S = graphs ? 112 : std::max(1, std::min(112, cdiv(span, AT)));
-            k_attn_part<1><<<dim3(S, 1), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
+            if (ahg == 4) k_attn_part<1, 4><<<dim3(S, 1, 4), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
+            else if (ahg == 2) k_attn_part<1, 2><<<dim3(S, 1, 2), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
+            else k_attn_part<1><<<dim3(S, 1), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
             k_attn_comb<<<dim3(1, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
         } else {
             if (fa) {   // MG_FA=1 (default): the FlashAttention-style f16 kernel, gate included
@@ -448,6 +508,7 @@ struct Engine {
     }
     // MG_GRAPH=1: one token = one CUDA graph a card (captured at the first); off: no gain measured (20 Dec: 44.79 vs 44.74 tok/s)
     int graphs = env("MG_GRAPH") ? std::atoi(env("MG_GRAPH")) : 0;
+    int ahg = env("MG_AHG") ? std::atoi(env("MG_AHG")) : 4;   // writing's attention: the 16 heads in 1, 2 or 4 groups of blocks (20 Dec evening, the same bits)
     int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 1;   // reading's attention: 1 k_fa (f16, 20 Dec), 0 k_attn_part<2> + k_attn_comb (f32)
     void forward(int c, int pos0, int T) {
         Card& K = M.cards[c];
@@ -492,9 +553,7 @@ struct Engine {
         if (T < 1 || T > M.tmax) throw std::runtime_error("mg: a chunk of " + std::to_string(T) + " tokens");
         if (pos0 + T > M.ctx) throw std::runtime_error("mg: the context (" + std::to_string(M.ctx) + ") is full");
         set_emb(toks, T);
-        std::thread t1([&]() { forward(1, pos0, T); });
-        forward(0, pos0, T);
-        t1.join();
+        g_pool.both([&](int c) { forward(c, pos0, T); });
         const int next = argmax();
         if (flog && dump_lo >= 0)
             for (int t = std::max(0, dump_lo); t < T; ++t) {
@@ -520,6 +579,13 @@ static void load_all(Model& M) {
     if (M.g.has("muse-glimmer.final_logit_softcapping")) M.softcap = (float) M.g.f("muse-glimmer.final_logit_softcapping");
     if (M.g.has("muse-glimmer.attention.sliding_window")) M.swa_window = (int) M.g.i("muse-glimmer.attention.sliding_window");
     M.embd = M.g.t("token_embd.weight").data;
+    if (!std::getenv("MG_EMB_RAM") || std::atoi(std::getenv("MG_EMB_RAM")) != 0) {   // 20 Dec evening: the token table (Q4_K, ~0.58 GB) out of the
+        // mapping once, so a new token's row is no page fault on the model file between two tokens; MG_EMB_RAM=0: the mapping
+        static std::vector<uint8_t> emb_ram;
+        const size_t nb = (size_t) VOCAB * NBN * QB;
+        emb_ram.assign(M.embd, M.embd + nb);
+        M.embd = emb_ram.data();
+    }
     std::vector<std::thread> th;
     for (int c = 0; c < NC; ++c) th.emplace_back([&, c]() { load_card(M, c); });
     for (auto& t : th) t.join();

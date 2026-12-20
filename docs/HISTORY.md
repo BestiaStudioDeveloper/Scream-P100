@@ -104,6 +104,21 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **20 Dec 2026 (evening):** 🌀 **Mistral 5 Nano reads prompts layer by layer.**
+  - **Why.** A chunk of 2,048 tokens picks nearly every expert of a layer. Reading chunk after chunk, ~70 % of all expert
+    halves crossed PCIe again for every chunk.
+  - **What changed.** A group of up to 4 chunks now goes through each layer before the next (`M5N_LM`). A layer's missing
+    experts are copied once a group. The next layer's experts for the first chunk are copied while the other chunks still run
+    the layer (`M5N_LM_PF`). Chunk states live in expert slots borrowed for the group. Snapshots inside a group are written
+    layer by layer.
+  - **Speed.** Cold reads at 125 W: a 4,198-token prompt **551 -> 717 tok/s**, a 33,577-token one **532 -> 642 tok/s**,
+    through the server a 16,951-token document 533 -> 632.
+  - **Checks.** The same logits and written tokens (`cmp`), and the same server answers.
+  - **A correction.** The 665 / ~600 tok/s given until now were measured with the prompt's experts still in VRAM from an
+    earlier run of the same prompt. From a cold cache it was 551 / 532.
+  - **Writing.** Card 1's work now runs on one thread bound to its NUMA node, not a new thread a token: 1-9 % faster, the same
+    logits.
+
 - **20 Dec 2026:** 🔆 **Muse Glimmer 1.5 on `mg`, an engine of its own** (`engine-mg/`), two days after Meta released the model.
   - **Correct from the first run.** The engine follows llama.cpp's `muse-glimmer` graph: KL 0.0009 / 0.003 on two short prompts
     and 0.0013 on the last 64 of 3,635 tokens, past the 2048-token window.

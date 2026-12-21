@@ -104,6 +104,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (night):** 🌀 **Mistral 5 Nano reads 3-8 % faster, the same logits.** A read's timeline (33,577 tokens, a card)
+  showed the compute stream busy 45.7 of 48 s, 4.5 s of it the P2P copies of each block's partial sums (25 MB a chunk, two or
+  three times a block). The last GEMM before an exchange now runs in two halves of 1,024 tokens, the first half crossing while
+  the second computes; in MoE blocks the shared expert's down GEMM goes last. cuBLAS takes the same kernel for 1,024 tokens as
+  for 2,048, so the logits stay (checked at 4k and 33k and through the server); slices of 512 changed them and are not used.
+  Cold at 125 W: 4,198 tokens 670 -> 723 tok/s, 33,577 700 -> 718. Tried the same night: an attention kernel with more loads
+  in flight (the same bits, no faster: the kernel is bound by its instructions, not by memory).
 - **21 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano samples on the cards.** A sampled token's draw needs only the 64 highest
   logits, but every token copied the whole 262,144-logit row to the host and searched it there: sampled writing was 15-27 %
   slower than greedy. Now each card sorts its half's highest logits (64-bit keys: the value's bits made ordered, the lower id

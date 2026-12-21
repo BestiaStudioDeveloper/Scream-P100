@@ -57,6 +57,12 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 - **Prompts in chunks.** Dense matrices through cuBLAS SGEMM (BF16 or Q8_0 widened to f32 exactly), the experts as an MXFP4 GEMM layer by layer
   (32 sums a thread) with the halves not in VRAM copied over PCIe, GDP's recurrence and attention token by token in the
   one-token path's arithmetic (2 query heads a block share each K/V row; the indexer reads each key row once for 8 queries). The same KL against llama.cpp as reading one token at a time; the last chunk leaves its experts in the VRAM slots.
+- **The exchange under the GEMM** (`M5N_XS`, 21 Dec). The cards meet two or three times a block of a chunk: each copies its
+  partial sums (2,048 x 3,072 floats, 25 MB) to the other over P2P, and that copy held the compute stream 4.5 s of a 48 s read
+  of 33,577 tokens. Now the last GEMM before an exchange runs in two halves of 1,024 tokens, the first half copied while the
+  second computes (in MoE blocks the shared expert's down GEMM goes last: latent_up first, then += shared down, one float
+  addition either way). cuBLAS takes the same kernel for 1,024 tokens as for 2,048, so the logits stay the same (checked at
+  4k and 33k); smaller slices change them and are not used. Cold, 125 W: 4,198 tokens 670 -> 723 tok/s, 33,577 700 -> 718.
 - **Prompts layer by layer** (`M5N_LM`, 20 Dec). A chunk of 2,048 tokens picks nearly every expert of a layer, so reading
   chunk after chunk copied ~70 % of all expert halves over PCIe again for every chunk. Now a group of up to 4 chunks goes
   through block l chunk by chunk before block l + 1: a block's missing halves are copied once a group, into the VRAM slots,
@@ -185,6 +191,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | Variable | Default | What it does |
 |---|---|---|
 | `M5N_CHUNK` | 0 (test program), 2048 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
+| `M5N_XS` | 2 | reading: the GEMM before each exchange in this many token slices of 1,024 or more, each copied while the next computes (1: one GEMM, then the copy); the same logits |
 | `M5N_LM`, `M5N_LM_PF` | 4, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits); the next block's experts copied while the group's other chunks run (0: off) |
 | `M5N_POOL` | 1 | card 1's work on one thread bound to its NUMA node once (0: a new thread a token, as before; writing 1–9 % slower, the same logits) |
 | `M5N_GRAPHS`, `M5N_EMB_RAM` | 1, 1 | the one-token path as CUDA graphs a card between the host's expert decisions and the attentions (+1.9 %; 0: launched one by one); the token table (1.6 GB) copied out of the model file's mapping at load, so a new token's row is no page fault between two tokens (0.69 -> 0.13 ms of idle cards a token; writing 69.5 with jitter -> 70.7 steady) |

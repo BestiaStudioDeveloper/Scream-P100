@@ -217,6 +217,8 @@ struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK toke
     const uint8_t** h_base = nullptr;
     PfTile *d_tup = nullptr, *d_tdn = nullptr, *h_tup = nullptr, *h_tdn = nullptr;   // the experts' tiles (8 / 4 picks)
     cudaEvent_t ev_x[2]{}, ev_sel{}, ev_cp[2]{}, ev_use[2]{}, ev_l{};
+    cudaStream_t cps{};          // 21 Dec: the sliced exchange's peer copies (gemm_xchg)
+    cudaEvent_t ev_s[8]{};       // a GEMM slice done
     unsigned xk = 0;          // the chunk exchanges so far (the receive buffer: xk % 2)
 };
 
@@ -1471,6 +1473,44 @@ struct Engine {
         ++P.xk;
         return lat ? P.lrecv[b] : P.recv[b];
     }
+    // 21 Dec (late evening): the last GEMM before a chunk's exchange (Y = X . W^T + beta Y, Y rows of N: the part) in xs slices of
+    // tokens, each slice copied into the other card's receive buffer on P.cps while the next slice computes (the exchange ran on
+    // the compute stream after the whole GEMM: 4.5 s of a 48 s read of 33k tokens a card). Then as xchg_pf: both cards meet on the
+    // host, each compute stream waits for the other's last copy. Every element is cuBLAS's sum for its row and token as before
+    // (checked: the same logits). Returns where the other card's partials landed on this card
+    int xs = 2;   // M5N_XS: slices of a chunk (1: one GEMM, then xchg_pf as before); 21 Dec: 2 (chunks of 2048) keeps the bits
+    const float* gemm_xchg(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, float beta) {
+        if (xs <= 1 || T < 2 * 1024) {   // slices of 1024 tokens or more: cuBLAS takes the same kernel as for 2048 (the same bits; smaller ones differ)
+            gemm(K, W, X, ldx, T, Y, N, beta);
+            return xchg_pf(K, Y, T, N, false);
+        }
+        Pf& P = K.pf;
+        const int c = K.c, o = 1 - c, b = (int) (P.xk % 2);
+        Card& O = M.cards[o];
+        float* dst = O.pf.recv[b];
+        const size_t n = (size_t) W.rows * W.cols;
+        if (W.q)
+            k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
+        else
+            k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
+        const int S = std::min({xs, 8, T / 1024}), ts = (T + S - 1) / S;
+        const float one = 1.f;
+        for (int s = 0; s < S; ++s) {
+            const int t0 = s * ts, tn = std::min(ts, T - t0);
+            if (tn <= 0) break;
+            if (cublasSgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, W.rows, tn, W.cols, &one, P.w32, W.cols, X + (size_t) t0 * ldx, ldx, &beta,
+                            Y + (size_t) t0 * N, N) != CUBLAS_STATUS_SUCCESS)
+                throw std::runtime_error("m5n: cublasSgemm failed");
+            CK(cudaEventRecord(P.ev_s[s], K.st));
+            CK(cudaStreamWaitEvent(P.cps, P.ev_s[s], 0));
+            CK(cudaMemcpyPeerAsync(dst + (size_t) t0 * N, o, Y + (size_t) t0 * N, c, (size_t) tn * N * 4, P.cps));
+        }
+        CK(cudaEventRecord(P.ev_x[b], P.cps));
+        bar.wait(NC);
+        CK(cudaStreamWaitEvent(K.st, O.pf.ev_x[b], 0));
+        ++P.xk;
+        return P.recv[b];
+    }
     // the next reads after block il for a chunk (into the chunk's rows)
     void next_reads_pf(Card& K, int il, HcRd& r1, HcRd& r2) {
         Pf& P = K.pf;
@@ -1682,6 +1722,9 @@ struct Engine {
         const int c = K.c;
         const float eps = M.eps_rms;
         HcRd r1, r2;
+        const Mat16* lw = nullptr;   // the mixer's last GEMM (its input lx, row stride lld): gemm_xchg once the reads are set
+        const float* lx = nullptr;
+        int lld = 0;
         {
             Block& b = K.B[il];
             if (b.moe) {
@@ -1701,7 +1744,7 @@ struct Engine {
                 else
                     k_gdp_core_T<<<dim3(GHC, 4), 64, 0, K.st>>>(b.S, P.gc, P.gy, b.dtb, b.A, P.go, T);
                 k_gdp_out_T<<<T, 32 * GHC, 0, K.st>>>(P.go, P.gy, b.snorm, P.gn, eps);
-                gemm(K, b.gwo, P.gn, GZ_C, T, P.part, N);
+                lw = &b.gwo, lx = P.gn, lld = GZ_C;
             } else {
                 gemm(K, b.aw, P.xa, N, T, P.ay, AROWS_C);
                 k_kv_T<<<T, 256, 0, K.st>>>(P.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
@@ -1741,30 +1784,30 @@ struct Engine {
                     k_attn_T4<2><<<dim3(QHC / 2, T), 256, 0, K.st>>>(P.ay, b.K, b.V, P.list, p0, 1.f / 16.f, P.ao);
                 else
                     k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(P.ay, b.K, b.V, P.list, p0, 1.f / 16.f, P.ao);
-                gemm(K, b.awo, P.ao, QHC * HD, T, P.part, N);
+                lw = &b.awo, lx = P.ao, lld = QHC * HD;
             }
             if (b.dense || b.moe) r1 = HcRd{b.hcf_r, b.ffn_norm, P.xf}, r2 = HcRd{};
             else next_reads_pf(K, il, r1, r2);
-            const float* th = xchg_pf(K, P.part, T, N, false);
+            const float* th = gemm_xchg(K, *lw, lx, lld, T, P.part, 0.f);
             k_join_T<<<T, 1024, 0, K.st>>>(P.part, th, c, P.st, b.hca_m, b.hca_w, r1, r2, eps);
             if (b.dense) {
                 gemm(K, b.fu, P.xf, N, T, P.sh, FDC);
                 k_relu2c<<<4096, 256, 0, K.st>>>(P.sh, (size_t) T * FDC);
-                gemm(K, b.fd, P.sh, FDC, T, P.part, N);
                 next_reads_pf(K, il, r1, r2);
-                th = xchg_pf(K, P.part, T, N, false);
+                th = gemm_xchg(K, b.fd, P.sh, FDC, T, P.part, 0.f);
                 k_join_T<<<T, 1024, 0, K.st>>>(P.part, th, c, P.st, b.hcf_m, b.hcf_w, r1, r2, eps);
             } else if (b.moe) {
                 gemm(K, b.su, P.xf, N, T, P.sh, FSC);
                 k_relu2c<<<4096, 256, 0, K.st>>>(P.sh, (size_t) T * FSC);
-                gemm(K, b.sd, P.sh, FSC, T, P.part, N);
+                // 21 Dec: the shared expert's down GEMM last, into the sliced exchange: part = latent_up, then += shared down
+                // (acc + part where it was part + acc: one float addition either way)
                 experts_pf(K, b, T, warm);
                 k_lat_sum_T<<<T, LAT, 0, K.st>>>(P.ey, P.latp);
                 th = xchg_pf(K, P.latp, T, LAT, true);
                 k_lat_norm_T<<<T, LAT, 0, K.st>>>(P.latp, th, c, b.rnorm, P.latn, eps);
-                gemm(K, b.lup, P.latn + LATC * c, LAT, T, P.part, N, 1.f);
+                gemm(K, b.lup, P.latn + LATC * c, LAT, T, P.part, N, 0.f);
                 next_reads_pf(K, il, r1, r2);
-                th = xchg_pf(K, P.part, T, N, false);
+                th = gemm_xchg(K, b.sd, P.sh, FSC, T, P.part, 1.f);
                 k_join_T<<<T, 1024, 0, K.st>>>(P.part, th, c, P.st, b.hcf_m, b.hcf_w, r1, r2, eps);
             }
         }
@@ -2328,6 +2371,8 @@ static void alloc_pf(Model& M, int c, int TC) {
     }
     CK(cudaEventCreateWithFlags(&P.ev_sel, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&P.ev_l, cudaEventDisableTiming));
+    CK(cudaStreamCreateWithFlags(&P.cps, cudaStreamNonBlocking));
+    for (auto& e : P.ev_s) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     if (cublasCreate(&P.cb) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("m5n: cublasCreate failed");
     cublasSetStream(P.cb, K.st);
     CK(cudaStreamSynchronize(K.st));
@@ -2477,6 +2522,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
     if (const char* v = env("M5N_MVTQ_R")) E.mvtq_r = atoi(v) == 2 ? 2 : 4;
+    if (const char* v = env("M5N_XS")) E.xs = std::max(1, atoi(v));
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2864,6 +2910,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
     if (const char* v = env("M5N_MVTQ_R")) E.mvtq_r = atoi(v) == 2 ? 2 : 4;
+    if (const char* v = env("M5N_XS")) E.xs = std::max(1, atoi(v));
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2972,6 +3019,7 @@ int main(int argc, char** argv) {
                     else if (k == "mu") E.mv_unr = atoi(v.c_str());
                     else if (k == "qg") E.mvq_g = atoi(v.c_str());
                     else if (k == "tr") E.mvtq_r = atoi(v.c_str()) == 2 ? 2 : 4;
+                    else if (k == "xs") E.xs = std::max(1, atoi(v.c_str()));
                     else if (k == "mb") E.mv_blk = std::max(32, std::min(256, atoi(v.c_str())));
                     else if (k == "po") g_pool.on = atoi(v.c_str()) != 0;
                     else if (k == "lm") E.lm = std::max(1, std::min(64, atoi(v.c_str())));

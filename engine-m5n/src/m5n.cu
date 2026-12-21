@@ -253,6 +253,8 @@ struct Card {
     TopkSt* tk = nullptr;   // topk2's radix select state
     int* sel;
     uint8_t* iflag;
+    int *ilist = nullptr, *lcnt = nullptr;   // 21 Dec: the flags as a list of ITOP positions (k_flag_list) and its segment counts
+    float* asum = nullptr;                   // k_attn_el's sums a head
     int* hsel;   // mapped host
     // M5N_PREFETCH (20 Dec): the next MoE block's router on this block's streams, its picks (hsel2, mapped) copied in ahead
     float *xr2 = nullptr, *rl2 = nullptr, *wsel2 = nullptr;
@@ -458,8 +460,9 @@ static void load_card(Model& M, int c) {
     auto f = [&](size_t n) { return zeros(K, n); };
     K.streams = f(HCS * N); K.xa = f(N); K.xr = f(N); K.xf = f(N);
     K.gy = f(GROWS_C); K.gc = f(GCH_C); K.go = f(GZ_C); K.gn = f(GZ_C);
-    K.ay = f(AROWS_C); K.ao = f(QHC * HD); K.ik = f(ID); K.sc = f((size_t) QHC * M.ctx); K.pmax = f((size_t) QHC * (M.ctx / AKB + 1)); K.tk = (TopkSt*) f((sizeof(TopkSt) + 3) / 4);
+    K.ay = f(AROWS_C); K.ao = f(QHC * HD); K.ik = f(ID); K.sc = f((size_t) QHC * M.ctx); K.pmax = f((size_t) QHC * std::max(M.ctx / AKB + 1, ITOP / AKL)); K.tk = (TopkSt*) f((sizeof(TopkSt) + 3) / 4);
     K.iqx = f(N); K.iq = f(IH * ID); K.iw = f(IH); K.iscore = f(M.ctx); K.iflag = (uint8_t*) dalloc(K, M.ctx);
+    K.ilist = (int*) dalloc(K, ITOP * 4), K.lcnt = (int*) dalloc(K, 128 * 4), K.asum = (float*) dalloc(K, QHC * 4);
     K.part = f(N); K.full = f(N); K.rl = f(NE); K.lat = f(LAT); K.latp = f(LAT); K.latf = f(LAT); K.latn = f(LAT);
     K.h = f((size_t) TK * FEC); K.ey = f((size_t) TK * LAT); K.wsel = f(TK); K.sh = f(FDC); K.logits = f(VH); K.am = f(2); K.amp = f(2 * AMB);
     K.sel = (int*) dalloc(K, TK * 4);
@@ -733,6 +736,10 @@ struct Engine {
     // kernels and inputs: the same bits.
     int ovl = 1;
     int attn2 = 1;   // the token path's attention as k_attn_sc + k_attn_v (k_attn_f's bits, 19 Dec night; M5N_ATTN2=0: k_attn_f)
+    // 21 Dec, writing deep in the context: M5N_ATTNL=1 the attention past ITOP over the indexer's list only (k_flag_cnt / k_flag_list,
+    // k_attn_scl, k_attn_vl: k_attn_sc + k_attn_v's bits without their passes over every position); M5N_DIDX=1 the token's indexer
+    // scores with k_idx_score_T3 (one query; k_idx_score's bits)
+    int attnl = 2, didx = 1;   // attnl 2: k_attn_vl as k_attn_el + k_attn_vx (the V rows once for all heads, in tiles)
     // M5N_PREFETCH=1 (20 Dec): a MoE block also runs the next MoE block's router on its streams (an early read) and copies the
     // predicted halves in ahead; a later pick of a slot whose copy may still run waits for the copies (caching only: the same bits)
     int prefetch = 0;
@@ -969,11 +976,25 @@ struct Engine {
             k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
             mv2(K, b.iqb, K.iqx, K.iq);
             k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
-            k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore);
+            if (didx)
+                k_idx_score_T3<<<dim3((pos + 1 + IK3 - 1) / IK3, 1), IK3, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos, 0, 1, K.iscore, M.ctx);
+            else
+                k_idx_score<<<(pos + 1 + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos + 1, K.iscore);
             topk_flags(K, pos + 1);
             fl = K.iflag;
         }
-        if (attn2) {
+        if (attnl && fl) {   // the ITOP flagged positions as a list, the attention over it
+            const int n = pos + 1, nbk = std::min((n + 255) / 256, 112), seg = ((n + nbk - 1) / nbk + 255) / 256 * 256;
+            const int nbs = (n + seg - 1) / seg;
+            k_flag_cnt<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt);
+            k_flag_list<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt, K.ilist);
+            k_attn_scl<<<ITOP / AKL, 256, 0, K.st>>>(K.ay, b.K, K.ilist, K.sc, 1.f / 16.f, K.pmax);
+            if (attnl == 2) {
+                k_attn_el<<<QHC, 256, 0, K.st>>>(K.ilist, K.sc, K.pmax, ITOP / AKL, K.asum);
+                k_attn_vx<<<HD / 32, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.asum, K.ao);
+            } else
+                k_attn_vl<<<QHC, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.pmax, ITOP / AKL, K.ao);
+        } else if (attn2) {
             const int nk = pos + 1, nb = (nk + AKB - 1) / AKB;
             k_attn_sc<<<nb, 256, 0, K.st>>>(K.ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
             k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, K.ao);
@@ -2282,6 +2303,8 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_OVL")) E.ovl = atoi(v);
     if (const char* v = env("M5N_GDP2")) E.gdp2 = atoi(v);
     if (const char* v = env("M5N_ATTN2")) E.attn2 = atoi(v);
+    if (const char* v = env("M5N_ATTNL")) E.attnl = atoi(v);
+    if (const char* v = env("M5N_DIDX")) E.didx = atoi(v);
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
@@ -2585,6 +2608,8 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_BAL")) g_bal = atoi(v);
     if (const char* v = env("M5N_OVL")) E.ovl = atoi(v);
     if (const char* v = env("M5N_ATTN2")) E.attn2 = atoi(v);
+    if (const char* v = env("M5N_ATTNL")) E.attnl = atoi(v);
+    if (const char* v = env("M5N_DIDX")) E.didx = atoi(v);
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
@@ -2601,7 +2626,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_GDP2")) E.gdp2 = atoi(v);
     const int bal0 = g_bal;
-    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, tkl, idx_split, mv3, router2, pf_dn128, prefetch, devcache, graphs; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.tkl, E.idx_split, E.mv3, E.router2, E.pf_dn128, E.prefetch, E.devcache, E.graphs};
+    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, tkl, idx_split, attnl, didx, mv3, router2, pf_dn128, prefetch, devcache, graphs; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.tkl, E.idx_split, E.attnl, E.didx, E.mv3, E.router2, E.pf_dn128, E.prefetch, E.devcache, E.graphs};
     const bool pool0 = g_pool.on;
     const int mvu0 = E.mv_unr, mvb0 = E.mv_blk, lm0 = E.lm, lp0 = E.lm_pf;
     for (size_t rep = 0; rep < sweep.size(); ++rep) {
@@ -2627,7 +2652,7 @@ int main(int argc, char** argv) {
         if (!cfg.empty()) {
             old = false;
             E.dec = E0.dec, E.rpw_up = E0.rpw_up, E.rpw_dn = E0.rpw_dn, E.mv_old = E0.mv_old, E.mv_big = E0.mv_big, E.mv_mid = E0.mv_mid;
-            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.tkl = E0.tkl, E.idx_split = E0.idx_split, E.mv3 = E0.mv3, E.router2 = E0.router2, E.pf_dn128 = E0.pf_dn128, E.prefetch = E0.prefetch, E.devcache = E0.devcache, E.graphs = E0.graphs, g_bal = bal0;
+            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.tkl = E0.tkl, E.idx_split = E0.idx_split, E.attnl = E0.attnl, E.didx = E0.didx, E.mv3 = E0.mv3, E.router2 = E0.router2, E.pf_dn128 = E0.pf_dn128, E.prefetch = E0.prefetch, E.devcache = E0.devcache, E.graphs = E0.graphs, g_bal = bal0;
             E.mv_unr = mvu0, E.mv_blk = mvb0, E.lm = lm0, E.lm_pf = lp0, g_pool.on = pool0;
             E.drop_graphs();   // (each run its own settings: captured again)
             std::string kv;
@@ -2651,6 +2676,8 @@ int main(int argc, char** argv) {
                     else if (k == "ix") E.idx2 = atoi(v.c_str());
                     else if (k == "tl") E.tkl = atoi(v.c_str());
                     else if (k == "is") E.idx_split = atoi(v.c_str());
+                    else if (k == "al") E.attnl = atoi(v.c_str());
+                    else if (k == "di") E.didx = atoi(v.c_str());
                     else if (k == "m3") E.mv3 = atoi(v.c_str());
                     else if (k == "rt") E.router2 = atoi(v.c_str());
                     else if (k == "d1") E.pf_dn128 = atoi(v.c_str());

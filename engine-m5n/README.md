@@ -10,9 +10,9 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | | |
 |---|---|
 | Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
-| Writing | **70–71 tok/s** one token at a time (code, 128 tokens) with the host CPU at its full clock (66–70 before CUDA graphs and the token table in RAM, 20 Dec evening), 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
+| Writing | **70–71 tok/s** one token at a time (code, 128 tokens) with the host CPU at its full clock (66–70 before CUDA graphs and the token table in RAM, 20 Dec evening), 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43; deep in the context (since 21 Dec, the attention over the indexer's list only) 42 tok/s after a 131,072-token prompt (33 before), 52 after a 223,936-token document and 42.5 after a 459,080-token one (33 and 22 before) |
 | Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 673 (533 chunk by chunk). Long prompts: a 131,072-token prompt in 194 s (**677 tok/s**; 263 s before the faster indexer of 21 Dec). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
-| Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: 128k leaves 36 % of the experts in VRAM, 256k 31 %, 512k 19 %. Through the server at 125 W: a 223,936-token document read in 348 s (**644 tok/s**) and a 459,080-token one in 12.9 min (**593 tok/s**), both with two facts hidden at 5 % and 60 % found (552 s and 27.6 min before the faster indexer of 21 Dec, the same answers word for word); writing at those depths 33 and 22 tok/s. 1M would need the K/V split across the cards |
+| Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: 128k leaves 36 % of the experts in VRAM, 256k 31 %, 512k 19 %. Through the server at 125 W: a 223,936-token document read in 348 s (**644 tok/s**) and a 459,080-token one in 12.9 min (**593 tok/s**), both with two facts hidden at 5 % and 60 % found (552 s and 27.6 min before the faster indexer of 21 Dec, the same answers word for word); writing at those depths 52 and 42.5 tok/s (33 and 22 before 21 Dec). 1M would need the K/V split across the cards |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
 | Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
 
@@ -36,6 +36,12 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
   scores gives a lower bound, the keys above it (and the first 2,048 equal to it) are collected in position order, and the old
   radix select runs on those few thousand (all keys when the sample misleads): the same lists, 5-6x faster. Each card lists
   half of a chunk's tokens and copies them to the other. A 459,080-token document: 27.6 -> 12.9 min.
+- **Writing deep in the context.** A written token's attention scored every position (writing -inf for those the indexer left
+  out), and its softmax went over all of them three times in 8 blocks: ~2.9 ms a layer at 460k. Now the indexer's flags become a
+  list of its 2,048 positions (`k_flag_cnt`, `k_flag_list`), only those keys are scored (`k_attn_scl`), each head's weights and
+  sum are taken over the list (`k_attn_el`: thread t still adds the positions p % 256 == t in ascending order, the others added
+  zeros), and the V rows go through shared memory in tiles once for all 8 heads (`k_attn_vx`, each head's chain in list order).
+  The same bits (all 64 written tokens' logits compared after a 131,072-token prompt); a layer at 460k 3.6 -> 0.44 ms.
 - **MXFP4 without a table.** A nibble goes straight to f32 bits (magnitude into exponent/mantissa, the sign to bit 31) against x
   scaled by 2^100, so every product is exact and every sum is the table version's times a power of two: the same bits, no
   conversion instruction. All sums are f32 in a fixed order (a warp a row, then one shuffle tree).
@@ -111,8 +117,8 @@ experts in VRAM and writes a little slower. Measured at 125 W:
 | `-c` | Experts in VRAM | Writing, short prompt | Long prompts |
 |---|---|---|---|
 | `128k` | 36 % | 70–71 tok/s (warm slots) | 65,536 tokens read in 97 s (672 tok/s) and 33,577 at 642 tok/s from empty slots (test program), then 39–43 tok/s writing |
-| `256k` | 31 % | 54 tok/s (the first answer after loading, empty slots) | 131,072 tokens read in 194 s (test program); through the server a 223,936-token document in 348 s (644 tok/s), then 33 tok/s writing |
-| `512k` | 19 % | 43 tok/s (the first answer after loading, empty slots) | through the server a 459,080-token document in 12.9 min (593 tok/s), then 22 tok/s writing |
+| `256k` | 31 % | 54 tok/s (the first answer after loading, empty slots) | 131,072 tokens read in 194 s (test program); through the server a 223,936-token document in 348 s (644 tok/s), then 52 tok/s writing |
+| `512k` | 19 % | 43 tok/s (the first answer after loading, empty slots) | through the server a 459,080-token document in 12.9 min (593 tok/s), then 42.5 tok/s writing |
 
 Both server documents had two facts hidden at 5 % and 60 % of the text; the model found both. Before 21 Dec the indexer made long
 reads much slower (552 s and 27.6 min for the two documents); see [How it works](#how-it-works). The model is trained for 1M (1,048,576), which would need the K/V
@@ -149,6 +155,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
 | `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
 | `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT` | 1, 1, 1, 2 | the faster attention and indexer top-k when writing, the chunk's GDP steps and attention (2 query heads a block); 0 (or 1 for `M5N_ATTNT`): the first kernels. All of them keep the bits |
+| `M5N_ATTNL`, `M5N_DIDX` | 2, 1 | writing past 2,048 positions: the attention over the indexer's list only (2: `k_attn_el` + `k_attn_vx`; 1: `k_attn_vl`, one kernel; 0: `k_attn_sc` + `k_attn_v` over every position), the indexer's scores with `k_idx_score_T3` (0: `k_idx_score`). The same bits; `bench/mb_dec.cu` checks and times them on one card |
 | `M5N_IDX2`, `M5N_TKL`, `M5N_IDXSPLIT` | 2, 2, 8192 | reading: the indexer's scores with a thread a key (`k_idx_score_T3`; 1: a warp a key, 0: the first kernel), its top-2,048 from a sample's candidates (`k_topk_list_T2`; 1: four radix passes over all scores), each card listing half of a chunk's tokens from this position on (0: both cards all). The same bits; `bench/mb_idx.cu` checks and times them on one card |
 | `M5N_MV3`, `M5N_ROUTER2` | 1, 1 | writing: matrix x vector with x through L1 (+2.9 %), the router's top-10 merged by one warp (the same picks); 0: the first kernels |
 | `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |

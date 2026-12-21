@@ -104,6 +104,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (late morning):** 🌀 **Mistral 5 Nano writes deep in the context up to 2x faster.** A written token's attention
+  scored every earlier position and took its softmax over all of them three times in 8 blocks (~2.9 ms a layer at 460k), although
+  only the indexer's 2,048 are used. Now the indexer's flags become a list, only the listed keys are scored, each head's weights
+  and sum are taken over the list in the old order, and the V rows go through shared memory once for all heads: the same bits
+  (all 64 written tokens' logits compared after a 131,072-token prompt: 33 -> 42 tok/s). At 125 W through the server: after a
+  223,936-token document 33 -> 52 tok/s, after a 459,080-token one 22 -> 42.5 tok/s, the same answers word for word.
+
 - **21 Dec 2026 (morning):** 🌀 **Mistral 5 Nano reads long prompts 1.6-2.1x faster.** Each new token's indexer scores every
   earlier position, so long reads grew with the square of the length (a 459,080-token document took 27.6 min). The scores now take
   a thread a key instead of a warp, with the warp's arithmetic done in the same order in one thread (the same bits, 3.5x); the

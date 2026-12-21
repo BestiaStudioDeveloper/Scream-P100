@@ -643,6 +643,225 @@ __global__ void __launch_bounds__(256) k_attn_v(const __half* __restrict__ V, in
     out[h * HD + t] = acc / sum;
 }
 
+// ------------------------------------------------------------------ 21 Dec: writing deep in the context. k_attn_v went over every
+// position three times in QHC blocks (n / 256 steps with block syncs: ~2.7 ms a layer at 460k); only the indexer's ITOP are used.
+// k_flag_cnt + k_flag_list: the flags of k_topk_flag2 / k_topk_ties as the list of their positions in ascending order (nb blocks
+// over contiguous segments, a segment's positions after the earlier segments'). The same ITOP positions.
+__global__ void __launch_bounds__(256) k_flag_cnt(const uint8_t* __restrict__ flag, int n, int seg, int* __restrict__ cnt) {
+    __shared__ int wc[8];
+    const int b0 = blockIdx.x * seg, b1 = min(n, b0 + seg), t = threadIdx.x;
+    int c = 0;
+    for (int p = b0 + t; p < b1; p += 256) c += flag[p] ? 1 : 0;
+    for (int o = 16; o; o >>= 1) c += __shfl_xor_sync(0xffffffffu, c, o);
+    if ((t & 31) == 0) wc[t >> 5] = c;
+    __syncthreads();
+    if (t == 0) {
+        int s = 0;
+        for (int i = 0; i < 8; ++i) s += wc[i];
+        cnt[blockIdx.x] = s;
+    }
+}
+__global__ void __launch_bounds__(256) k_flag_list(const uint8_t* __restrict__ flag, int n, int seg, const int* __restrict__ cnt,
+                                                   int* __restrict__ list) {
+    __shared__ int wc[8];
+    const int b0 = blockIdx.x * seg, b1 = min(n, b0 + seg), t = threadIdx.x, lane = t & 31, w = t >> 5;
+    int off = 0;
+    for (int i = 0; i < (int) blockIdx.x; ++i) off += cnt[i];
+    for (int q0 = b0; q0 < b1; q0 += 256) {
+        const int p = q0 + t;
+        const bool f = p < b1 && flag[p];
+        const unsigned bal = __ballot_sync(0xffffffffu, f);
+        if (lane == 0) wc[w] = __popc(bal);
+        __syncthreads();
+        int before = off, tot = 0;
+        for (int i = 0; i < 8; ++i) {
+            if (i < w) before += wc[i];
+            tot += wc[i];
+        }
+        if (f) list[before + __popc(bal & ((1u << lane) - 1u))] = p;
+        off += tot;
+        __syncthreads();
+    }
+}
+// k_attn_sc's scores of the listed keys only (a warp a key for all QHC heads, its arithmetic): scl[h][i] for list entry i, each
+// block's largest a head into pmax[h][block]. grid ITOP / AKL
+constexpr int AKL = 16;
+__global__ void __launch_bounds__(256) k_attn_scl(const float* __restrict__ q, const __half* __restrict__ K, const int* __restrict__ list,
+                                                  float* __restrict__ scl, float scale, float* __restrict__ pmax) {
+    __shared__ float qs[QHC][HD];
+    __shared__ float wm[8][QHC];
+    const int t = threadIdx.x, lane = t & 31, w = t >> 5;
+    for (int i = t; i < QHC * HD; i += 256) qs[i / HD][i % HD] = q[i];
+    __syncthreads();
+    float mx[QHC];
+#pragma unroll
+    for (int h = 0; h < QHC; ++h) mx[h] = -INFINITY;
+    for (int kk = w; kk < AKL; kk += 8) {
+        const int i = blockIdx.x * AKL + kk, p = list[i];
+        const __half* k = K + (size_t) p * HD;
+        float kv[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) kv[j] = __half2float(k[lane + 32 * j]);
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) {
+            float d = 0.f;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) d = fmaf(qs[h][lane + 32 * j], kv[j], d);
+            d = warp_sum(d) * scale;
+            if (lane == 0) scl[(size_t) h * ITOP + i] = d;
+            mx[h] = fmaxf(mx[h], d);
+        }
+    }
+    if (lane == 0)
+#pragma unroll
+        for (int h = 0; h < QHC; ++h) wm[w][h] = mx[h];
+    __syncthreads();
+    if (t < QHC) {
+        float m = wm[0][t];
+        for (int i = 1; i < 8; ++i) m = fmaxf(m, wm[i][t]);
+        pmax[(size_t) t * gridDim.x + blockIdx.x] = m;
+    }
+}
+// k_attn_v's output over the list: a block a head; the max over pmax (exact in any order); e = expf(s - max); thread t's sum over
+// the listed positions p with p % 256 == t in ascending order, as k_attn_v's loop over all p (the unlisted ones add +0.f: no change),
+// then block_sum; then the nonzero weights in ascending positions and k_attn_v's V sum. grid QHC
+__global__ void __launch_bounds__(256) k_attn_vl(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ scl,
+                                                 const float* __restrict__ pmax, int nb, float* __restrict__ out) {
+    __shared__ float red[32];
+    __shared__ int ls[ITOP], lp[ITOP];
+    __shared__ float es[ITOP], le[ITOP];
+    __shared__ int wcnt[8];
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < nb; i += 256) mx = fmaxf(mx, pmax[(size_t) h * nb + i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[w] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    const float* s = scl + (size_t) h * ITOP;
+    for (int i = t; i < ITOP; i += 256) {
+        const float si = s[i];
+        ls[i] = list[i], es[i] = si == -INFINITY ? 0.f : expf(si - mx);
+    }
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < ITOP; i += 4) {   // this thread's positions (p % 256 == t) in list order = ascending
+        const int4 p4 = *reinterpret_cast<const int4*>(&ls[i]);
+        if ((p4.x & 255) == t) sum += es[i];
+        if ((p4.y & 255) == t) sum += es[i + 1];
+        if ((p4.z & 255) == t) sum += es[i + 2];
+        if ((p4.w & 255) == t) sum += es[i + 3];
+    }
+    sum = block_sum(sum, red);
+    int base = 0;
+    for (int i0 = 0; i0 < ITOP; i0 += 256) {   // the nonzero weights in list order
+        const int i = i0 + t;
+        const float e = es[i];
+        const unsigned bal = __ballot_sync(0xffffffffu, e != 0.f);
+        if (lane == 0) wcnt[w] = __popc(bal);
+        __syncthreads();
+        int off = base, tot = 0;
+        for (int k = 0; k < 8; ++k) {
+            if (k < w) off += wcnt[k];
+            tot += wcnt[k];
+        }
+        off += __popc(bal & ((1u << lane) - 1u));
+        if (e != 0.f) lp[off] = ls[i], le[off] = e;
+        base += tot;
+        __syncthreads();
+    }
+    const int L = base;
+    float acc = 0.f;
+    constexpr int U = 16;
+    const __half* vt = V + t;
+    float cur[U], nxt[U];
+    int i = 0;
+    if (L >= U)
+#pragma unroll
+        for (int u = 0; u < U; ++u) cur[u] = __half2float(vt[(size_t) lp[u] * HD]);
+    for (; i + U <= L; i += U) {
+        const bool more = i + 2 * U <= L;
+        if (more)
+#pragma unroll
+            for (int u = 0; u < U; ++u) nxt[u] = __half2float(vt[(size_t) lp[i + U + u] * HD]);
+#pragma unroll
+        for (int u = 0; u < U; ++u) acc = fmaf(le[i + u], cur[u], acc);
+        if (more)
+#pragma unroll
+            for (int u = 0; u < U; ++u) cur[u] = nxt[u];
+    }
+    for (; i < L; ++i) acc = fmaf(le[i], __half2float(vt[(size_t) lp[i] * HD]), acc);
+    out[h * HD + t] = acc / sum;
+}
+// k_attn_vl in two kernels (M5N_ATTNL=2): its V sum read the 2,048 listed V rows in each of the QHC blocks, 16 rows in flight a
+// thread (~130 us a layer). k_attn_el: a block a head, k_attn_vl's max, weights (written back over scl) and sum (into sums[h]).
+// k_attn_vx: a block 32 of the HD dims for all QHC heads (a warp a head, a lane a dim); the listed V rows in tiles of VXT rows
+// through shared memory (all threads' loads in flight at once), then each head's sum in list order over its nonzero weights:
+// k_attn_vl's fmaf chain for each (head, dim). The same bits. grid QHC; grid HD / 32
+__global__ void __launch_bounds__(256) k_attn_el(const int* __restrict__ list, float* __restrict__ scl, const float* __restrict__ pmax, int nb,
+                                                 float* __restrict__ sums) {
+    __shared__ float red[32];
+    __shared__ int ls[ITOP];
+    __shared__ float es[ITOP];
+    const int h = blockIdx.x, t = threadIdx.x, lane = t & 31, w = t >> 5;
+    float mx = -INFINITY;
+    for (int i = t; i < nb; i += 256) mx = fmaxf(mx, pmax[(size_t) h * nb + i]);
+    for (int o = 16; o; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    if (lane == 0) red[w] = mx;
+    __syncthreads();
+    mx = red[0];
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, red[i]);
+    __syncthreads();
+    float* s = scl + (size_t) h * ITOP;
+    for (int i = t; i < ITOP; i += 256) {
+        const float si = s[i];
+        const float e = si == -INFINITY ? 0.f : expf(si - mx);
+        ls[i] = list[i], es[i] = e, s[i] = e;
+    }
+    __syncthreads();
+    float sum = 0.f;
+    for (int i = 0; i < ITOP; i += 4) {
+        const int4 p4 = *reinterpret_cast<const int4*>(&ls[i]);
+        if ((p4.x & 255) == t) sum += es[i];
+        if ((p4.y & 255) == t) sum += es[i + 1];
+        if ((p4.z & 255) == t) sum += es[i + 2];
+        if ((p4.w & 255) == t) sum += es[i + 3];
+    }
+    sum = block_sum(sum, red);
+    if (t == 0) sums[h] = sum;
+}
+constexpr int VXT = 256;
+__global__ void __launch_bounds__(256) k_attn_vx(const __half* __restrict__ V, const int* __restrict__ list, const float* __restrict__ es,
+                                                 const float* __restrict__ sums, float* __restrict__ out) {
+    __shared__ __align__(16) __half vt[VXT][32];
+    __shared__ float et[QHC][VXT];
+    const int t = threadIdx.x, lane = t & 31, h = t >> 5, d0 = blockIdx.x * 32;
+    float acc = 0.f;
+    for (int i0 = 0; i0 < ITOP; i0 += VXT) {
+        uint4 u[VXT * 4 / 256];
+#pragma unroll
+        for (int k = 0; k < VXT * 4 / 256; ++k) {   // row r's 32 dims = 4 x 16 bytes
+            const int x = k * 256 + t, r = x >> 2, q = x & 3;
+            u[k] = *reinterpret_cast<const uint4*>(V + (size_t) list[i0 + r] * HD + d0 + 8 * q);
+        }
+        for (int x = t; x < QHC * VXT; x += 256) et[x / VXT][x % VXT] = es[(size_t) (x / VXT) * ITOP + i0 + x % VXT];
+#pragma unroll
+        for (int k = 0; k < VXT * 4 / 256; ++k) {
+            const int x = k * 256 + t, r = x >> 2, q = x & 3;
+            *reinterpret_cast<uint4*>(&vt[r][8 * q]) = u[k];
+        }
+        __syncthreads();
+        for (int r = 0; r < VXT; ++r) {
+            const float e = et[h][r];
+            if (e != 0.f) acc = fmaf(e, __half2float(vt[r][lane]), acc);
+        }
+        __syncthreads();
+    }
+    out[h * HD + d0 + lane] = acc / sums[h];
+}
+
 // ------------------------------------------------------------------ the router: sigmoid, the pick by sigmoid + bias, the weights
 // normalized and scaled; one block of 512. sel/wsel on the card, hsel: the picks in mapped host memory for the host's cache
 __global__ void k_router(const float* __restrict__ logit, const float* __restrict__ bias, float scale, int* __restrict__ sel,

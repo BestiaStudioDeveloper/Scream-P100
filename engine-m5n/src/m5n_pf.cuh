@@ -446,6 +446,77 @@ __global__ void __launch_bounds__(256) k_idx_score_T2(const float* __restrict__ 
         }
     }
 }
+// 21 Dec: k_idx_score_T2's scores with a thread a key instead of a warp: the key's 128 values in registers (as floats), and the
+// warp's arithmetic done in one thread in the same order, so the same bits: lane i's four products in j order
+// (fmaf(q[i + 32j], k[i + 32j], d) from d = 0), then warp_sum's xor tree (16, 8, 4, 2, 1). The tree is a binary tree over the
+// lanes in bit-reversed order, so the leaves are taken in that order and summed on a stack of 5 partial sums. No shuffles
+// (T2: 20 a pair). The queries come from shared memory as float4 (a lane's four q values), the same for the whole warp.
+// grid (ceil(nmax / IK3), ceil(NQ / IQ3)), IK3 threads
+constexpr int IQ3 = 8, IK3 = 128;
+__global__ void __launch_bounds__(IK3, 3) k_idx_score_T3(const float* __restrict__ q, const float* __restrict__ w, float wscale,
+                                                         const __half* __restrict__ Ki, int p0, int t0, int nq,
+                                                         float* __restrict__ score, int ctx) {
+    __shared__ float4 qs[IQ3][IH][32];   // qs[a][h][i] = q_h[i], q_h[i + 32], q_h[i + 64], q_h[i + 96]
+    __shared__ float ws[IQ3][IH];        // w_h * wscale (T2's product)
+    const int q0 = blockIdx.y * IQ3, nqb = min(IQ3, nq - q0);
+    for (int x = threadIdx.x; x < IQ3 * IH * 32; x += blockDim.x) {
+        const int a = x / (IH * 32), h = (x / 32) % IH, i = x % 32;
+        const float* qq = q + (size_t) (t0 + q0 + a) * IH * ID + h * ID + i;
+        qs[a][h][i] = a < nqb ? make_float4(qq[0], qq[32], qq[64], qq[96]) : make_float4(0.f, 0.f, 0.f, 0.f);
+    }
+    if (threadIdx.x < IQ3 * IH) {
+        const int a = threadIdx.x / IH, h = threadIdx.x % IH;
+        ws[a][h] = a < nqb ? w[(size_t) (t0 + q0 + a) * IH + h] * wscale : 0.f;
+    }
+    __syncthreads();
+    const int p = blockIdx.x * IK3 + threadIdx.x;
+    if (p >= p0 + t0 + q0 + nqb) return;   // past every query of the block
+    float kf[ID];
+    {
+        const uint4* k4 = reinterpret_cast<const uint4*>(Ki + (size_t) p * ID);
+#pragma unroll
+        for (int v = 0; v < ID / 8; ++v) {
+            const uint4 u = k4[v];
+            const uint32_t uu[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&uu[e]));
+                kf[8 * v + 2 * e] = f.x, kf[8 * v + 2 * e + 1] = f.y;
+            }
+        }
+    }
+    for (int a = 0; a < nqb; ++a) {
+        if (p >= p0 + t0 + q0 + a + 1) continue;   // past this query's last key
+        float s = 0.f;
+#pragma unroll
+        for (int h = 0; h < IH; ++h) {
+            float t0s = 0.f, t1s = 0.f, t2s = 0.f, t3s = 0.f, d = 0.f;
+#pragma unroll
+            for (int r = 0; r < 32; ++r) {
+                const int i = ((r & 1) << 4) | ((r & 2) << 2) | (r & 4) | ((r & 8) >> 2) | ((r & 16) >> 4);   // lane: r bit-reversed
+                const float4 qv = qs[a][h][i];
+                float v = 0.f;
+                v = fmaf(qv.x, kf[i], v);
+                v = fmaf(qv.y, kf[i + 32], v);
+                v = fmaf(qv.z, kf[i + 64], v);
+                v = fmaf(qv.w, kf[i + 96], v);
+                // the xor tree: lanes i and i ^ 16 first (r, r + 1), then pairs of those (i ^ 8), ...
+                if (!(r & 1)) { t0s = v; continue; }
+                v = t0s + v;
+                if (!(r & 2)) { t1s = v; continue; }
+                v = t1s + v;
+                if (!(r & 4)) { t2s = v; continue; }
+                v = t2s + v;
+                if (!(r & 8)) { t3s = v; continue; }
+                v = t3s + v;
+                if (!(r & 16)) { d = v; continue; }
+                d = d + v;
+            }
+            s = fmaf(fmaxf(d, 0.f), ws[a][h], s);
+        }
+        score[(size_t) (q0 + a) * ctx + p] = s;
+    }
+}
 // the ITOP largest of a query's n scores as a list of positions in ascending order (ties: the earlier positions first, as
 // k_topk_flags): an 8-bit radix select of the order-preserving keys, then a block scan. One block of 1024 a query
 __global__ void __launch_bounds__(1024) k_topk_list_T(const float* __restrict__ score, int ctx, int p0, int t0, int* __restrict__ list) {
@@ -505,6 +576,158 @@ __global__ void __launch_bounds__(1024) k_topk_list_T(const float* __restrict__ 
         base_gt += tg, base_eq += te;
         __syncthreads();
     }
+}
+// 21 Dec: k_topk_list_T's lists (the same: the ITOP largest keys, ties at the threshold to the earlier positions, positions in
+// ascending order) with one pass over a query's n scores instead of five (four radix passes with most keys on one or two bins'
+// shared atomics, and the scan). A sample of TKS scores at evenly spaced positions gives a lower bound tlo: its R-th largest, R
+// about twice the sample's share of ITOP. One pass copies the keys >= tlo with their positions, in position order, into the
+// query's candidate rows (cand: [NQ] x (TKC keys, TKC positions)); k_topk_list_T's radix select and scan then run over the
+// candidates. When at least ITOP keys are >= tlo, every key >= the ITOP-th largest is a candidate, so the list is the same; when
+// the sample misleads (fewer than ITOP candidates, or more than TKC) the block does k_topk_list_T's work over all n scores, as it
+// does for short rows (n < TKMIN).
+constexpr int TKS = 2048, TKC = 16384, TKMIN = 16384;
+// k_topk_list_T's body over key_at(i), i < n, writing pos_at(i) (one block of 1024)
+template <class KeyAt, class PosAt>
+__device__ __forceinline__ void tk_select_list(KeyAt key_at, PosAt pos_at, int n, int* __restrict__ out) {
+    __shared__ unsigned hist[256];
+    __shared__ unsigned pre_s, need_s;
+    __shared__ int wcnt[32], wcnt2[32];
+    if (threadIdx.x == 0) pre_s = 0, need_s = ITOP;
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) hist[i] = 0;
+        __syncthreads();
+        const unsigned pre = pre_s, mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+        for (int p = threadIdx.x; p < n; p += blockDim.x) {
+            const unsigned key = key_at(p);
+            if ((key & mask) == pre) atomicAdd(&hist[(key >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            unsigned need = need_s, acc = 0;
+            int b = 255;
+            for (; b > 0; --b) {
+                if (acc + hist[b] >= need) break;
+                acc += hist[b];
+            }
+            pre_s = pre | ((unsigned) b << shift);
+            need_s = need - acc;
+        }
+        __syncthreads();
+    }
+    const unsigned T = pre_s;
+    const int quota = (int) need_s;
+    int base_gt = 0, base_eq = 0;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    for (int base = 0; base < n; base += blockDim.x) {
+        const int p = base + threadIdx.x;
+        const unsigned key = p < n ? key_at(p) : 0u;
+        const bool gt = p < n && key > T, eq = p < n && key == T;
+        const unsigned mg = __ballot_sync(0xffffffffu, gt), me = __ballot_sync(0xffffffffu, eq);
+        if (lane == 0) wcnt[w] = __popc(mg), wcnt2[w] = __popc(me);
+        __syncthreads();
+        int bg = 0, be = 0, tg = 0, te = 0;
+        for (int i = 0; i < 32; ++i) {
+            if (i < w) bg += wcnt[i], be += wcnt2[i];
+            tg += wcnt[i], te += wcnt2[i];
+        }
+        const int rg = base_gt + bg + __popc(mg & ((1u << lane) - 1u));
+        const int re = base_eq + be + __popc(me & ((1u << lane) - 1u));
+        if (gt || (eq && re < quota)) out[rg + min(re, quota)] = pos_at(p);
+        base_gt += tg, base_eq += te;
+        __syncthreads();
+    }
+}
+__global__ void __launch_bounds__(1024) k_topk_list_T2(const float* __restrict__ score, int ctx, int p0, int t0, int* __restrict__ list,
+                                                       unsigned* __restrict__ cand) {
+    __shared__ unsigned smp[TKS];
+    __shared__ int wc[8 * 32], we[8 * 32];
+    __shared__ int tot_s[2];
+    const int qi = blockIdx.x, tok = t0 + qi, n = p0 + tok + 1;
+    const float* sc = score + (size_t) qi * ctx;
+    int* out = list + (size_t) tok * ITOP;
+    auto full_key = [sc](int p) { return fkey(sc[p]); };
+    auto full_pos = [](int p) { return p; };
+    if (n < TKMIN) {
+        tk_select_list(full_key, full_pos, n, out);
+        return;
+    }
+    for (int s = threadIdx.x; s < TKS; s += blockDim.x) smp[s] = fkey(sc[(int) ((long long) s * n / TKS)]);
+    __syncthreads();
+    for (int k = 2; k <= TKS; k <<= 1)   // a bitonic sort of the sample, ascending
+        for (int j = k >> 1; j > 0; j >>= 1) {
+            for (int t = threadIdx.x; t < TKS / 2; t += blockDim.x) {
+                const int i = 2 * j * (t / j) + (t % j), l = i + j;
+                const unsigned a = smp[i], b = smp[l];
+                if ((a > b) == ((i & k) == 0)) smp[i] = b, smp[l] = a;
+            }
+            __syncthreads();
+        }
+    const int R = min(TKS, 2 * ((ITOP * TKS + n - 1) / n) + 8);
+    const unsigned tlo = smp[TKS - R];
+    unsigned* ck = cand + (size_t) qi * 2 * TKC;
+    int* cp = reinterpret_cast<int*>(ck + TKC);
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    // candidates: every key > tlo, and of the keys == tlo only the first ITOP by position (more can never be taken: when the
+    // threshold is tlo, the quota is at most ITOP). A position's place = (keys > tlo before it) + min(keys == tlo before it, ITOP)
+    int bgt = 0, beq = 0;
+    bool ovf = false;
+    for (int b0 = 0; b0 < n; b0 += 8 * 1024) {   // 8 rows of 1024 positions a step, in position order (row, warp, lane)
+        unsigned kk[8], mg[8], me[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int p = b0 + j * 1024 + threadIdx.x;
+            kk[j] = p < n ? fkey(sc[p]) : 0u;
+        }
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const bool in = b0 + j * 1024 + (int) threadIdx.x < n;
+            mg[j] = __ballot_sync(0xffffffffu, in && kk[j] > tlo);
+            me[j] = __ballot_sync(0xffffffffu, in && kk[j] == tlo);
+        }
+        if (lane == 0)
+#pragma unroll
+            for (int j = 0; j < 8; ++j) wc[j * 32 + w] = __popc(mg[j]), we[j * 32 + w] = __popc(me[j]);
+        __syncthreads();
+        if (w < 2) {   // the 256 counts' exclusive scan (warp 0: > tlo, warp 1: == tlo): lane l takes entries 8l .. 8l + 7
+            int* c = w ? we : wc;
+            int v[8], s = 0;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) v[e] = c[lane * 8 + e], s += v[e];
+            int incl = s;
+            for (int o = 1; o < 32; o <<= 1) {
+                const int u = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += u;
+            }
+            int ex = incl - s;
+#pragma unroll
+            for (int e = 0; e < 8; ++e) c[lane * 8 + e] = ex, ex += v[e];
+            if (lane == 31) tot_s[w] = incl;
+        }
+        __syncthreads();
+        const int tg = tot_s[0], te = tot_s[1];
+        if (bgt + tg + min(beq + te, ITOP) > TKC) {
+            ovf = true;
+            break;
+        }
+        const unsigned lt = (1u << lane) - 1u;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int G = bgt + wc[j * 32 + w] + __popc(mg[j] & lt), E = beq + we[j * 32 + w] + __popc(me[j] & lt);
+            if (((mg[j] >> lane) & 1u) || (((me[j] >> lane) & 1u) && E < ITOP)) {
+                const int r = G + min(E, ITOP);
+                ck[r] = kk[j], cp[r] = b0 + j * 1024 + threadIdx.x;
+            }
+        }
+        bgt += tg, beq += te;
+        __syncthreads();
+    }
+    const int base = bgt + min(beq, ITOP);
+    if (ovf || bgt + beq < ITOP) {
+        tk_select_list(full_key, full_pos, n, out);
+        return;
+    }
+    tk_select_list([ck](int i) { return ck[i]; }, [cp](int i) { return cp[i]; }, base, out);
 }
 // attention of every token's 8 heads over its keys (all positions 0 .. pos, or the ITOP of its list past ITOP): k_attn_f's
 // arithmetic in position order. grid (QHC, T), 256 threads; s: scratch [T][QHC][ITOP]

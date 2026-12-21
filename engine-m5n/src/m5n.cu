@@ -207,13 +207,14 @@ struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK toke
     float *emb = nullptr, *st, *xa, *xr, *xf, *mix, *gy, *gc, *go, *gn, *eh, *ay, *ao, *part, *recv[2], *rl, *wsel, *lat, *latp, *latn, *lrecv[2], *sh,
         *ey, *w32, *iq, *iw, *isc;
     int *sel, *list;
+    unsigned* tkc = nullptr;   // k_topk_list_T2's candidate rows (nq x 2 x TKC)
     uint8_t* stg = nullptr;   // 2 x nstg expert halves (staging for the halves not in VRAM slots)
     const uint8_t** d_base = nullptr;
     int *d_ofs = nullptr, *d_rows = nullptr;
     int *h_sel = nullptr, *h_ofs = nullptr, *h_rows = nullptr;   // page-locked
     const uint8_t** h_base = nullptr;
     PfTile *d_tup = nullptr, *d_tdn = nullptr, *h_tup = nullptr, *h_tdn = nullptr;   // the experts' tiles (8 / 4 picks)
-    cudaEvent_t ev_x[2]{}, ev_sel{}, ev_cp[2]{}, ev_use[2]{};
+    cudaEvent_t ev_x[2]{}, ev_sel{}, ev_cp[2]{}, ev_use[2]{}, ev_l{};
     unsigned xk = 0;          // the chunk exchanges so far (the receive buffer: xk % 2)
 };
 
@@ -1319,7 +1320,13 @@ struct Engine {
     int gdp2 = 1;      // the chunk's GDP steps with k_gdp_core_T2 (the same bits as k_gdp_core_T; M5N_GDP2=0: the old one)
     int pf_resfirst = 0;   // M5N_PF_RES=1: the chunk's resident experts first, in one launch (19 Dec night: 582 tok/s against 646, off)
     int attnT = 2;   // the chunk's attention: 2 / 4 query heads a block (k_attn_T4, k_attn_T's bits), 1: k_attn_T (M5N_ATTNT)
-    int idx2 = 1;    // the chunk's indexer scores with k_idx_score_T2 (IQB queries a key row, the same bits; M5N_IDX2=0: k_idx_score_T)
+    int idx2 = 2;    // the chunk's indexer scores: 2 k_idx_score_T3 (21 Dec: a thread a key, no shuffles, 3.5x), 1 k_idx_score_T2 (IQB queries a key row), 0 k_idx_score_T; the same bits
+    int tkl = 2;     // M5N_TKL: the chunk's top-ITOP lists: 2 k_topk_list_T2 (21 Dec: one pass over a sample's candidates), 1 k_topk_list_T; the same lists
+    // M5N_IDXSPLIT (21 Dec): from this p0 on, each card scores and lists half of the chunk's tokens (card 0 the first half) and
+    // copies its lists into the other card's; both cards computed every list the same way before (the same queries, keys and
+    // kernels on both), so the lists and the bits stay. The copy comes before the attention that reads the lists; the attention's
+    // join (xchg_pf) orders the next copy after the other card's attention. 0: every card all lists
+    int idx_split = 8192;
     int pf_dn128 = 0;   // M5N_DN128=1: the chunk's DOWN experts with k_moe_gemm2<false, 128> (the same sums; 20 Dec: 648 tok/s either way, off)
     // warm: the last chunk of a prompt leaves its experts in the VRAM slots (copied from staging on the card), so the writing
     // after it starts with a warm cache as after a prompt read token by token
@@ -1533,13 +1540,29 @@ struct Engine {
                     k_layernorm_T<<<T, 1024, 0, K.st>>>(P.xa, b.iqn_w, b.iqn_b, iqx, N, M.eps_ln);
                     gemm(K, b.iqb, iqx, N, T, P.iq, IH * ID);
                     gemm_f32(K, b.iproj, IH, N, P.xa, N, T, P.iw, IH);
-                    for (int t0 = std::max(0, ITOP - p0); t0 < T; t0 += P.nq) {
-                        const int nq = std::min(P.nq, T - t0), nmax = p0 + t0 + nq;
-                        if (idx2)
+                    int ra = std::max(0, ITOP - p0), rb = T;   // this card's rows of lists
+                    const bool split = idx_split > 0 && p0 >= idx_split && T - ra >= 2;
+                    if (split) (c == 0 ? rb : ra) = ra + (T - ra) / 2;
+                    for (int t0 = ra; t0 < rb; t0 += P.nq) {
+                        const int nq = std::min(P.nq, rb - t0), nmax = p0 + t0 + nq;
+                        if (idx2 == 2)
+                            k_idx_score_T3<<<dim3((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3), IK3, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
+                        else if (idx2)
                             k_idx_score_T2<<<dim3((nmax + 63) / 64, (nq + IQB - 1) / IQB), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, nq, P.isc, M.ctx);
                         else
                             k_idx_score_T<<<dim3((nmax + 7) / 8, nq), 256, 0, K.st>>>(P.iq, P.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, p0, t0, P.isc, M.ctx);
-                        k_topk_list_T<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list);
+                        if (tkl == 2)
+                            k_topk_list_T2<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list, P.tkc);
+                        else
+                            k_topk_list_T<<<nq, 1024, 0, K.st>>>(P.isc, M.ctx, p0, t0, P.list);
+                    }
+                    if (split) {   // my rows into the other card's lists, then its rows here
+                        const int o = 1 - c;
+                        Card& O = M.cards[o];
+                        CK(cudaMemcpyPeerAsync(O.pf.list + (size_t) ra * ITOP, o, P.list + (size_t) ra * ITOP, c, (size_t) (rb - ra) * ITOP * 4, K.st));
+                        CK(cudaEventRecord(P.ev_l, K.st));
+                        bar.wait(NC);
+                        CK(cudaStreamWaitEvent(K.st, O.pf.ev_l, 0));
                     }
                 }
                 if (attnT == 4)
@@ -2121,6 +2144,7 @@ static void alloc_pf(Model& M, int c, int TC) {
     P.w32 = f(mx);
     P.iq = f(T * IH * ID), P.iw = f(T * IH), P.isc = f((size_t) P.nq * M.ctx);
     P.sel = (int*) dalloc(K, T * TK * 4), P.list = (int*) dalloc(K, T * ITOP * 4);
+    P.tkc = (unsigned*) dalloc(K, (size_t) P.nq * 2 * TKC * 4);
     P.stg = (uint8_t*) dalloc(K, (size_t) 2 * P.nstg * HALF_EXP);
     P.d_base = (const uint8_t**) dalloc(K, NE * sizeof(void*));
     P.d_ofs = (int*) dalloc(K, (NE + 1) * 4), P.d_rows = (int*) dalloc(K, T * TK * 4);
@@ -2141,6 +2165,7 @@ static void alloc_pf(Model& M, int c, int TC) {
         CK(cudaEventRecord(P.ev_use[i], K.st));
     }
     CK(cudaEventCreateWithFlags(&P.ev_sel, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&P.ev_l, cudaEventDisableTiming));
     if (cublasCreate(&P.cb) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("m5n: cublasCreate failed");
     cublasSetStream(P.cb, K.st);
     CK(cudaStreamSynchronize(K.st));
@@ -2260,6 +2285,8 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
+    if (const char* v = env("M5N_TKL")) E.tkl = atoi(v);
+    if (const char* v = env("M5N_IDXSPLIT")) E.idx_split = atoi(v);
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
@@ -2561,6 +2588,8 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_TOPK2")) E.topk2 = atoi(v);
     if (const char* v = env("M5N_ATTNT")) E.attnT = atoi(v);
     if (const char* v = env("M5N_IDX2")) E.idx2 = atoi(v);
+    if (const char* v = env("M5N_TKL")) E.tkl = atoi(v);
+    if (const char* v = env("M5N_IDXSPLIT")) E.idx_split = atoi(v);
     if (const char* v = env("M5N_MV3")) E.mv3 = atoi(v);
     if (const char* v = env("M5N_ROUTER2")) E.router2 = atoi(v);
     if (const char* v = env("M5N_DN128")) E.pf_dn128 = atoi(v);
@@ -2572,7 +2601,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_PF_RES")) E.pf_resfirst = atoi(v);
     if (const char* v = env("M5N_GDP2")) E.gdp2 = atoi(v);
     const int bal0 = g_bal;
-    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, mv3, router2, pf_dn128, prefetch, devcache, graphs; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.mv3, E.router2, E.pf_dn128, E.prefetch, E.devcache, E.graphs};
+    struct { int dec, rpw_up, rpw_dn; bool mv_old; int mv_big, mv_mid, pf_up, pf_dn, pf_gemm, ovl, gdp2, pf_resfirst, attn2, topk2, attnT, idx2, tkl, idx_split, mv3, router2, pf_dn128, prefetch, devcache, graphs; } const E0{E.dec, E.rpw_up, E.rpw_dn, E.mv_old, E.mv_big, E.mv_mid, E.pf_up, E.pf_dn, E.pf_gemm, E.ovl, E.gdp2, E.pf_resfirst, E.attn2, E.topk2, E.attnT, E.idx2, E.tkl, E.idx_split, E.mv3, E.router2, E.pf_dn128, E.prefetch, E.devcache, E.graphs};
     const bool pool0 = g_pool.on;
     const int mvu0 = E.mv_unr, mvb0 = E.mv_blk, lm0 = E.lm, lp0 = E.lm_pf;
     for (size_t rep = 0; rep < sweep.size(); ++rep) {
@@ -2598,7 +2627,7 @@ int main(int argc, char** argv) {
         if (!cfg.empty()) {
             old = false;
             E.dec = E0.dec, E.rpw_up = E0.rpw_up, E.rpw_dn = E0.rpw_dn, E.mv_old = E0.mv_old, E.mv_big = E0.mv_big, E.mv_mid = E0.mv_mid;
-            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.mv3 = E0.mv3, E.router2 = E0.router2, E.pf_dn128 = E0.pf_dn128, E.prefetch = E0.prefetch, E.devcache = E0.devcache, E.graphs = E0.graphs, g_bal = bal0;
+            E.pf_up = E0.pf_up, E.pf_dn = E0.pf_dn, E.pf_gemm = E0.pf_gemm, E.ovl = E0.ovl, E.gdp2 = E0.gdp2, E.pf_resfirst = E0.pf_resfirst, E.attn2 = E0.attn2, E.topk2 = E0.topk2, E.attnT = E0.attnT, E.idx2 = E0.idx2, E.tkl = E0.tkl, E.idx_split = E0.idx_split, E.mv3 = E0.mv3, E.router2 = E0.router2, E.pf_dn128 = E0.pf_dn128, E.prefetch = E0.prefetch, E.devcache = E0.devcache, E.graphs = E0.graphs, g_bal = bal0;
             E.mv_unr = mvu0, E.mv_blk = mvb0, E.lm = lm0, E.lm_pf = lp0, g_pool.on = pool0;
             E.drop_graphs();   // (each run its own settings: captured again)
             std::string kv;
@@ -2620,6 +2649,8 @@ int main(int argc, char** argv) {
                     else if (k == "tk") E.topk2 = atoi(v.c_str());
                     else if (k == "aT") E.attnT = atoi(v.c_str());
                     else if (k == "ix") E.idx2 = atoi(v.c_str());
+                    else if (k == "tl") E.tkl = atoi(v.c_str());
+                    else if (k == "is") E.idx_split = atoi(v.c_str());
                     else if (k == "m3") E.mv3 = atoi(v.c_str());
                     else if (k == "rt") E.router2 = atoi(v.c_str());
                     else if (k == "d1") E.pf_dn128 = atoi(v.c_str());

@@ -104,6 +104,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (morning):** 🌀 **Mistral 5 Nano reads long prompts 1.6-2.1x faster.** Each new token's indexer scores every
+  earlier position, so long reads grew with the square of the length (a 459,080-token document took 27.6 min). The scores now take
+  a thread a key instead of a warp, with the warp's arithmetic done in the same order in one thread (the same bits, 3.5x); the
+  top-2,048 comes from one pass over a sample's candidates instead of five passes over all scores (the same lists, 5-6x); each card
+  lists half of a chunk's tokens. At 125 W through the server: 223,936 tokens in 348 s (552 before), 459,080 in 12.9 min (27.6),
+  the same answers word for word; the test program reads 131,072 tokens in 194 s (263).
+
 - **21 Dec 2026:** 🌀 **Mistral 5 Nano: pick the context.** The server takes `-c 128k` (the default), `256k` or `512k` (or a count
   of positions up to 524,288) and refuses more with a clear message; the measured numbers for each are in
   [engine-m5n/README.md](../engine-m5n/README.md#context-sizes).

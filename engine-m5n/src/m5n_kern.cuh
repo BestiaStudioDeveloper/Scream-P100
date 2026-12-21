@@ -1714,4 +1714,42 @@ __global__ void k_argmax_f(const float* __restrict__ part, int base, float* __re
     if (lane == 0) out[0] = v, out[1] = __int_as_float(base + idx);
 }
 
+
+// ================================================================== 21 Dec: a sampled pick's candidates on the card (q4e_serve's
+// Picker::pick(e, ..)): a logits row's k highest in the picker's order (value descending, the lower id first on equal values) as
+// 64-bit keys (the value's bits made ordered) << 32 | ~id. A block sorts 2048 keys descending (bitonic) and keeps its first k;
+// levels of blocks until one is left. Every key is exact (the value comes back bit for bit), so the host's merge of both cards'
+// lists is the row's own top k
+__device__ __forceinline__ uint32_t ord_key(float v) {
+    const uint32_t u = __float_as_uint(v);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+// x (n floats, ids base + i) or kin (n keys); out: k keys a block (descending)
+__global__ void __launch_bounds__(1024) k_top_keys(const float* __restrict__ x, const unsigned long long* __restrict__ kin, int n,
+                                                   int base, int k, unsigned long long* __restrict__ kout) {
+    __shared__ unsigned long long s[2048];
+    const int b0 = blockIdx.x * 2048;
+    for (int j = threadIdx.x; j < 2048; j += 1024) {
+        const int i = b0 + j;
+        unsigned long long key = 0ull;
+        if (i < n) key = x ? ((unsigned long long) ord_key(x[i]) << 32) | (unsigned long long) (~(uint32_t) (base + i)) : kin[i];
+        s[j] = key;
+    }
+    __syncthreads();
+    for (int size = 2; size <= 2048; size <<= 1)
+        for (int stride = size >> 1; stride > 0; stride >>= 1) {
+            const int t = threadIdx.x, i = 2 * t - (t & (stride - 1)), j = i + stride;
+            const bool desc = (i & size) == 0;
+            const unsigned long long a = s[i], b = s[j];
+            if (desc ? a < b : a > b) s[i] = b, s[j] = a;
+            __syncthreads();
+        }
+    for (int j = threadIdx.x; j < k; j += 1024) kout[(size_t) blockIdx.x * k + j] = s[j];
+}
+// out[i] = x[ids[i] - base] for the ids in [base, base + n), others untouched
+__global__ void k_gather_row(const float* __restrict__ x, int base, int n, const int* __restrict__ ids, int m, float* __restrict__ out) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < m && ids[i] >= base && ids[i] < base + n) out[i] = x[ids[i] - base];
+}
+
 }  // namespace m5n

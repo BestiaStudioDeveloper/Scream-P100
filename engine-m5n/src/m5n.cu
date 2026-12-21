@@ -820,7 +820,7 @@ struct Engine {
     }
     // 21 Dec: a Q8_0 matrix (every mat-vec path: one kernel, the Q8_0 order, so mv / mv2 / M5N_MV=old give the same bits). Rows a
     // warp from bench/mb_q8.cu (125 W): 4 from mvq_mid rows (x read once for 4 rows), else 2; G 1 (M5N_MVQG=2: two chunks loaded ahead)
-    int mvq_mid = 1024, mvq_g = 1;
+    int mvq_mid = 1024, mvq_g = 1, mvtq_r = 4;   // M5N_MVTQ_R: rows a warp in the windows (4 or 2) from mvq_mid rows
     void mvq(Card& K, const Mat16& m, const float* x, float* y, int act, int acc, cudaStream_t s) {
         if (m.rows >= mvq_mid) {
             if (mvq_g == 2) k_mv3q<4, 2><<<(m.rows + 31) / 32, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
@@ -1112,11 +1112,17 @@ struct Engine {
         k_kv_store<<<1, HD, 0, K.st>>>(K.ay + QHC * HD, b.K, b.V, pos);
         k_layernorm<<<1, 128, 0, K.st>>>(K.ay + QHC * HD + 2 * HD, b.ikn_w, b.ikn_b, K.ik, ID, M.eps_ln);
         k_idx_store<<<1, ID, 0, K.st>>>(K.ik, b.Ki, pos);
+        attn_core(K, b, K.xa, K.ay, K.ao, pos);
+        mv2(K, b.awo, K.ao, K.part);
+    }
+    // the attention of the query at pos (its block input xa, its q / K / V row ay, out ao) over positions 0 .. pos, the K/V and
+    // indexer rows already stored: the indexer past ITOP, then the attention (the token path's kernels; 21 Dec: a window's rows too)
+    void attn_core(Card& K, const Block& b, const float* xa, const float* ay, float* ao, int pos) {
         const uint8_t* fl = nullptr;
         if (pos + 1 > ITOP) {
-            k_layernorm<<<1, 1024, 0, K.st>>>(K.xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
+            k_layernorm<<<1, 1024, 0, K.st>>>(xa, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
             mv2(K, b.iqb, K.iqx, K.iq);
-            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, K.xa, K.iw);
+            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, xa, K.iw);
             if (didx)
                 k_idx_score_T3<<<dim3((pos + 1 + IK3 - 1) / IK3, 1), IK3, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, pos, 0, 1, K.iscore, M.ctx);
             else
@@ -1129,19 +1135,18 @@ struct Engine {
             const int nbs = (n + seg - 1) / seg;
             k_flag_cnt<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt);
             k_flag_list<<<nbs, 256, 0, K.st>>>(fl, n, seg, K.lcnt, K.ilist);
-            k_attn_scl<<<ITOP / AKL, 256, 0, K.st>>>(K.ay, b.K, K.ilist, K.sc, 1.f / 16.f, K.pmax);
+            k_attn_scl<<<ITOP / AKL, 256, 0, K.st>>>(ay, b.K, K.ilist, K.sc, 1.f / 16.f, K.pmax);
             if (attnl == 2) {
                 k_attn_el<<<QHC, 256, 0, K.st>>>(K.ilist, K.sc, K.pmax, ITOP / AKL, K.asum);
-                k_attn_vx<<<HD / 32, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.asum, K.ao);
+                k_attn_vx<<<HD / 32, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.asum, ao);
             } else
-                k_attn_vl<<<QHC, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.pmax, ITOP / AKL, K.ao);
+                k_attn_vl<<<QHC, 256, 0, K.st>>>(b.V, K.ilist, K.sc, K.pmax, ITOP / AKL, ao);
         } else if (attn2) {
             const int nk = pos + 1, nb = (nk + AKB - 1) / AKB;
-            k_attn_sc<<<nb, 256, 0, K.st>>>(K.ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
-            k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, K.ao);
+            k_attn_sc<<<nb, 256, 0, K.st>>>(ay, b.K, nk, fl, K.sc, M.ctx, 1.f / 16.f, K.pmax);
+            k_attn_v<<<QHC, 256, 0, K.st>>>(b.V, nk, K.sc, M.ctx, K.pmax, nb, ao);
         } else
-            k_attn_f<<<QHC, HD, 0, K.st>>>(K.ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, K.ao);
-        mv2(K, b.awo, K.ao, K.part);
+            k_attn_f<<<QHC, HD, 0, K.st>>>(ay, b.K, b.V, pos + 1, fl, K.sc, M.ctx, 1.f / 16.f, ao);
     }
     // a MoE block's routed experts as the host decides them (the router's picks out of evsel); K.st waits for them (evexp)
     void moe_host_experts(Card& K, const Block& b, int c, int pred_nl) {
@@ -1962,7 +1967,7 @@ struct Engine {
         const int rpw = m.rows >= mv_big ? 4 : m.rows >= mv_mid ? 2 : 1;
         const int g = (m.rows + 8 * rpw - 1) / (8 * rpw);
         if (m.q) {   // 21 Dec: Q8_0 rows (k_mvTq: each vector the token path's Q8_0 bits); 4 rows a warp for T <= 2 from mvq_mid rows, else 2
-            const int rq = m.rows >= mvq_mid && T <= 2 ? 4 : 2, gq = (m.rows + 8 * rq - 1) / (8 * rq);
+            const int rq = m.rows >= mvq_mid ? mvtq_r : 2, gq = (m.rows + 8 * rq - 1) / (8 * rq);
 #define M5N_MVTQ(TT) do { if (rq == 4) k_mvTq<TT, 4><<<gq, 256, 0, K.st>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
                           else k_mvTq<TT, 2><<<gq, 256, 0, K.st>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); } while (0)
             switch (T) {
@@ -2105,21 +2110,9 @@ struct Engine {
                 k_kv_T<<<T, 256, 0, K.st>>>(W.ay, b.K, b.V, b.Ki, b.ikn_w, b.ikn_b, M.eps_ln, p0);
                 if (p0 + T <= ITOP)
                     k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(W.ay, b.K, b.V, nullptr, p0, 1.f / 16.f, W.ao);
-                else
-                    for (int t = 0; t < T; ++t) {   // the token path's kernels a query (its indexer past ITOP)
-                        const int n = p0 + t + 1;
-                        const uint8_t* fl = nullptr;
-                        if (n > ITOP) {
-                            k_layernorm<<<1, 1024, 0, K.st>>>(W.xa + (size_t) t * N, b.iqn_w, b.iqn_b, K.iqx, N, M.eps_ln);
-                            mv2(K, b.iqb, K.iqx, K.iq);
-                            k_mv_f32<<<1, 256, N * 4, K.st>>>(b.iproj, N, IH, W.xa + (size_t) t * N, K.iw);
-                            k_idx_score<<<(n + 7) / 8, 256, 0, K.st>>>(K.iq, K.iw, 1.f / sqrtf((float) (IH * ID)), b.Ki, n, K.iscore);
-                            topk_flags(K, n);
-                            fl = K.iflag;
-                        }
-                        k_attn_f<<<QHC, HD, 0, K.st>>>(W.ay + (size_t) t * AROWS_C, b.K, b.V, n, fl, K.sc, M.ctx, 1.f / 16.f,
-                                                         W.ao + (size_t) t * QHC * HD);
-                    }
+                else   // the token path's attention a query (its indexer past ITOP; 21 Dec: attn_core's list attention, the same bits)
+                    for (int t = 0; t < T; ++t)
+                        attn_core(K, b, W.xa + (size_t) t * N, W.ay + (size_t) t * AROWS_C, W.ao + (size_t) t * QHC * HD, p0 + t);
                 mvT(K, b.awo, W.ao, QHC * HD, T, W.part, N);
             }
             if (b.dense || b.moe) r1 = HcRd{b.hcf_r, b.ffn_norm, W.xf}, r2 = HcRd{};
@@ -2483,6 +2476,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
+    if (const char* v = env("M5N_MVTQ_R")) E.mvtq_r = atoi(v) == 2 ? 2 : 4;
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2537,7 +2531,11 @@ struct M5nServe : q4e::ServeEngine {
     int vocab() const override { return VOCAB; }
     int max_context() const override { return ctx; }
     bool is_eos(int t) const override { return t == 2; }
-    int max_window() const override { return 1; }
+    // 21 Dec: verify windows of up to wmax tokens (TWMAX with --lookup: prompt-lookup drafts; phase 4's window path, the token
+    // path's bits for every row), else one token a window as before
+    int wmax = 1, win_n = 0;
+    int win_tok[TWMAX] = {};
+    int max_window() const override { return wmax; }
     const std::vector<int>& tokens() const override { return toks; }
     std::string info() const override { return "model=mistral5-nano engine_build=m5n"; }
     // pictures (GENI): a run of [IMG] tokens a picture in the server's ids, the rows m5n_vis made (the model's width)
@@ -2681,17 +2679,109 @@ struct M5nServe : q4e::ServeEngine {
         return next;
     }
     void verify(const int* win, int n, int* next) override {
-        if (n != 1) throw std::runtime_error("m5n verifies one token a window");
-        if ((int) toks.size() >= ctx) throw std::runtime_error("the context is full");
-        next[0] = step(win[0], true);
-        pending = win[0];
+        if (n < 1 || n > wmax) throw std::runtime_error("m5n: a window of " + std::to_string(n) + " tokens");
+        if ((int) toks.size() + n > ctx) throw std::runtime_error("the context is full");
+        if (n == 1) {
+            next[0] = step(win[0], true);
+            pending = win[0];
+            win_n = 0;
+            return;
+        }
+        E.run_window(win, (int) toks.size(), n, next);   // K/V rows and GDP states through all n; commit keeps the accepted ones
+        std::copy(win, win + n, win_tok);
+        win_n = n;
+        pending = -1;
     }
     void commit(int a) override {
+        if (win_n > 1) {
+            if (a < 0 || a >= win_n) throw std::runtime_error("m5n: commit past its window");
+            E.window_keep(a, win_n);   // the GDP states as after row a (K/V rows past it are written again later)
+            toks.insert(toks.end(), win_tok, win_tok + a + 1);
+            win_n = 0;
+            return;
+        }
         if (a != 0 || pending < 0) throw std::runtime_error("m5n: commit without its verify");
         toks.push_back(pending);
         pending = -1;
     }
+    // 21 Dec: a sampled pick's candidates on the cards (q4e_serve's Picker::pick(e, ..)): row r's k highest (k_top_keys on each
+    // card's half, the two lists merged here), and single raw logits by id (k_gather_row)
+    unsigned long long *tk_d[NC][2] = {}, *tk_h[NC] = {};
+    int *tg_id[NC] = {}, *tg_hid = nullptr;
+    float *tg_out[NC] = {}, *tg_hout[NC] = {};
+    static constexpr int TK_MAX = 1024;
+    const float* row_dev(int c, int r) const {
+        if (win_n > 1) return r >= 0 && r < win_n ? M.cards[c].win.logits + (size_t) r * VH : nullptr;
+        return r == 0 ? M.cards[c].logits : nullptr;
+    }
+    void tk_alloc() {
+        if (tk_h[0]) return;
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            for (int i = 0; i < 2; ++i) CK(cudaMalloc((void**) &tk_d[c][i], (size_t) (VH / 2048 + 1) * TK_MAX * 8));
+            CK(cudaHostAlloc((void**) &tk_h[c], (size_t) TK_MAX * 8, cudaHostAllocPortable));
+            CK(cudaMalloc((void**) &tg_id[c], TK_MAX * 4));
+            CK(cudaMalloc((void**) &tg_out[c], TK_MAX * 4));
+            CK(cudaHostAlloc((void**) &tg_hout[c], TK_MAX * 4, cudaHostAllocPortable));
+        }
+        CK(cudaHostAlloc((void**) &tg_hid, TK_MAX * 4, cudaHostAllocPortable));
+    }
+    int top_logits(int r, int k, float* vals, int* ids) override {
+        if (k < 1 || k > TK_MAX || !row_dev(0, r)) return -1;
+        tk_alloc();
+        for (int c = 0; c < NC; ++c) {
+            Card& K = M.cards[c];
+            CK(cudaSetDevice(c));
+            int n = VH, blocks = (n + 2047) / 2048, cur = 0;
+            k_top_keys<<<blocks, 1024, 0, K.st>>>(row_dev(c, r), nullptr, n, VH * c, k, tk_d[c][cur]);
+            while (blocks > 1) {
+                n = blocks * k, blocks = (n + 2047) / 2048;
+                k_top_keys<<<blocks, 1024, 0, K.st>>>(nullptr, tk_d[c][cur], n, 0, k, tk_d[c][1 - cur]);
+                cur = 1 - cur;
+            }
+            CK(cudaMemcpyAsync(tk_h[c], tk_d[c][cur], (size_t) k * 8, cudaMemcpyDeviceToHost, K.st));
+        }
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaStreamSynchronize(M.cards[c].st));
+        }
+        int a = 0, b = 0;   // both lists descending: merge the first k
+        for (int i = 0; i < k; ++i) {
+            const unsigned long long key = (b >= k || (a < k && tk_h[0][a] > tk_h[1][b])) ? tk_h[0][a++] : tk_h[1][b++];
+            const uint32_t o = (uint32_t) (key >> 32), u = (o & 0x80000000u) ? (o & 0x7fffffffu) : ~o;
+            std::memcpy(&vals[i], &u, 4);
+            ids[i] = (int) ~(uint32_t) key;
+        }
+        return k;
+    }
+    bool logits_at(int r, const int* ids, int n, float* out) override {
+        if (n < 0 || n > TK_MAX || !row_dev(0, r)) return false;
+        if (n == 0) return true;
+        tk_alloc();
+        std::memcpy(tg_hid, ids, (size_t) n * 4);
+        for (int c = 0; c < NC; ++c) {
+            Card& K = M.cards[c];
+            CK(cudaSetDevice(c));
+            CK(cudaMemcpyAsync(tg_id[c], tg_hid, (size_t) n * 4, cudaMemcpyHostToDevice, K.st));
+            k_gather_row<<<(n + 255) / 256, 256, 0, K.st>>>(row_dev(c, r), VH * c, VH, tg_id[c], n, tg_out[c]);
+            CK(cudaMemcpyAsync(tg_hout[c], tg_out[c], (size_t) n * 4, cudaMemcpyDeviceToHost, K.st));
+        }
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaStreamSynchronize(M.cards[c].st));
+        }
+        for (int i = 0; i < n; ++i) {
+            if (ids[i] < 0 || ids[i] >= VOCAB) return false;
+            out[i] = tg_hout[ids[i] / VH][i];
+        }
+        return true;
+    }
     const float* logits(int r) override {
+        if (win_n > 1) {   // a window's row r (both halves)
+            if (r < 0 || r >= win_n) return nullptr;
+            E.window_logits(r);
+            return E.hlog;
+        }
         if (r != 0) return nullptr;
         for (int c = 0; c < NC; ++c) {
             CK(cudaSetDevice(c));
@@ -2708,11 +2798,15 @@ static int serve_main(int argc, char** argv) {
     const int chunk = env("M5N_CHUNK") ? std::max(0, atoi(env("M5N_CHUNK"))) : 1024;   // 0: the prompt one token at a time
     mtp_beside(a.model);
     Model* M = new Model(a.model);
-    load_model(*M, a.max_ctx, -1, nsnap, chunk);
+    const bool win = a.lookup > 0;   // 21 Dec: prompt-lookup drafts verified in windows of up to TWMAX tokens
+    load_model(*M, a.max_ctx, -1, nsnap, chunk, win);
     Engine* E = new Engine(*M);
     engine_env(*E);
     if (chunk > 0) CK(cudaHostAlloc((void**) &E->hembT, (size_t) chunk * N * 4, cudaHostAllocPortable));
+    if (win) CK(cudaHostAlloc((void**) &E->hembW, (size_t) TWMAX * N * 4, cudaHostAllocPortable));
     M5nServe S(*M, *E, a.max_ctx);
+    if (win) S.wmax = TWMAX;
+    std::fprintf(stderr, "m5n serve: %s\n", win ? "prompt-lookup drafts in windows of up to 4 tokens" : "one token a window");
     return q4e::serve(S, a);
 }
 
@@ -2769,6 +2863,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
     if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
     if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
+    if (const char* v = env("M5N_MVTQ_R")) E.mvtq_r = atoi(v) == 2 ? 2 : 4;
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2876,6 +2971,7 @@ int main(int argc, char** argv) {
                     else if (k == "gr") E.graphs = atoi(v.c_str());
                     else if (k == "mu") E.mv_unr = atoi(v.c_str());
                     else if (k == "qg") E.mvq_g = atoi(v.c_str());
+                    else if (k == "tr") E.mvtq_r = atoi(v.c_str()) == 2 ? 2 : 4;
                     else if (k == "mb") E.mv_blk = std::max(32, std::min(256, atoi(v.c_str())));
                     else if (k == "po") g_pool.on = atoi(v.c_str()) != 0;
                     else if (k == "lm") E.lm = std::max(1, std::min(64, atoi(v.c_str())));

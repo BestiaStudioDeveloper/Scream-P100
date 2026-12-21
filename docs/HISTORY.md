@@ -104,6 +104,17 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano samples on the cards.** A sampled token's draw needs only the 64 highest
+  logits, but every token copied the whole 262,144-logit row to the host and searched it there: sampled writing was 15-27 %
+  slower than greedy. Now each card sorts its half's highest logits (64-bit keys: the value's bits made ordered, the lower id
+  first on equal values; a bitonic sort of 2,048 a block, level after level), the ids a request's logit_bias or penalties move
+  get their raw values too, and the host draws from the merged list: with 64 + that many from the cards no other token can
+  reach the top 64, so the draw is the same (seeded replies checked word for word). Through the server at 125 W: code edit
+  70.5 -> 79.4 tok/s, quote 67.9 -> 72.2, prose 81.4 -> 92.9, short 80.2 -> 91.7. Verify windows: each piece of the window's
+  vectors is loaded once for all rows (it was loaded for every row) and the rows past 2,048 positions take the token path's
+  list attention: windows of 4 with every draft accepted 89-93 -> 117-121 tok/s on code (60 -> 74 after 33,577 tokens), the
+  same tokens. The server can check prompt-lookup drafts in them (`M5N_LOOKUP=3`, the same answers), but a window of 4 still
+  costs about 3 tokens' time, so they pay only on quoting (+4-6 %) and stay off by default.
 - **21 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 90 tok/s on the current upload.** Writing one token reads every dense
   matrix once (on a card ~2.4B weights a token, more than half of a token's time in BF16). ggml-org's current upload has them in
   Q8_0, and `m5n` now keeps them so on the cards instead of rounding them to BF16 at load: int8 rows and f16 scales in two

@@ -10,11 +10,11 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | | |
 |---|---|
 | Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0023 against llama.cpp on the same file, the same top-1 on 151/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
-| Writing | **90 tok/s** one token at a time (code, 128 tokens) on the current upload, its Q8_0 dense weights read as stored (21 Dec evening; 70–72 with them in BF16, as on revision `5b23cec`), with the host CPU at its full clock (55–59 under a powersave governor on BF16, see [Host CPU clock](#host-cpu-clock)); after a 33,577-token prompt 60 (44 in BF16); through the server 65.6 tok/s after a 223,936-token document (52 in BF16, 33 before 21 Dec) and 48 after a 459,080-token one (42.5 in BF16, 22 before 21 Dec) |
+| Writing | **90 tok/s** one token at a time (code, 128 tokens) on the current upload, its Q8_0 dense weights read as stored (21 Dec evening; 70–72 with them in BF16, as on revision `5b23cec`), with the host CPU at its full clock (55–59 under a powersave governor on BF16, see [Host CPU clock](#host-cpu-clock)); after a 33,577-token prompt 60 (44 in BF16); through the server 65.6 tok/s after a 223,936-token document (52 in BF16, 33 before 21 Dec) and 48 after a 459,080-token one (42.5 in BF16, 22 before 21 Dec); sampled replies (temperature 0.7) as fast as greedy since 21 Dec evening (the pick from the cards' top-k, the same tokens; 6–14 % faster through the server) |
 | Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 673 (533 chunk by chunk). Long prompts: a 131,072-token prompt in 194 s (**677 tok/s**; 263 s before the faster indexer of 21 Dec). The Q8_0 upload reads at the same speed (125 W, from empty slots, the same file both ways: 4,198 tokens 657–710 tok/s with the Q8_0 weights kept, 671–694 rounded to BF16; 33,577 tokens 703 and 700). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
 | Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: with the Q8_0 upload 128k leaves 45 % of the experts in VRAM, 256k 39 %, 512k 28 % (36, 31 and 19 % with BF16 dense weights). Through the server at 125 W: a 223,936-token document read in 350 s (**640 tok/s**) and a 459,080-token one in 12.9 min (**593 tok/s**), both with two facts hidden at 5 % and 60 % found (552 s and 27.6 min before the faster indexer of 21 Dec); writing at those depths 65.6 and 48 tok/s (52 and 42.5 in BF16, 33 and 22 before 21 Dec). 1M would need the K/V split across the cards |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
-| Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
+| Not yet | drafts that pay: the MTP head is exact and the server checks prompt-lookup drafts in windows, but a window still costs ~3 tokens' time (see below), so both are off by default; several conversations at once |
 
 ## How it works
 
@@ -70,7 +70,20 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 - **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
   logits). The MTP head (`blk.40`) drafts for them exactly (the written tokens never change), but on these two cards a window
   costs ~2.3 tokens' time and the drafts are accepted 58 % of the time on code and far less on prose, so it is off by default.
-- **Serving.** `m5n --serve` speaks the line protocol of our `engine-q4e` (`src/q4e_serve.cpp`, copied unchanged): one
+  Since 21 Dec the server checks prompt-lookup drafts (the conversation's own earlier tokens, `M5N_LOOKUP=3`) in windows too,
+  with the same answers as without (greedy and seeded sampling, checked). A window's mat-vecs now load each piece of the T
+  vectors once for all rows (a window of 4: 0.55 of four single products instead of more than 0.8), and its rows past 2,048
+  positions take the token path's list attention. With every draft accepted, code writes 117–121 tok/s instead of 89–93; but a
+  window of 4 still costs about 3 tokens' time (the experts of four tokens, the joins), so lookup drafts pay only where the reply
+  copies the prompt (quoting a document +4–6 %) and lose up to 11 % on short replies: off by default.
+- **Sampled picks from the cards** (21 Dec). A sampled token's draw needs only the 64 highest logits (top-k / top-p / min-p over
+  them, as Strata's sampler), but every token copied the whole 262,144-logit row to the host and searched it there. Now each card
+  sorts its half's highest logits (`k_top_keys`: 64-bit keys, value bits made ordered and the lower id first, a bitonic sort
+  of 2,048 a block, level after level) and the host merges the two lists. The ids a request moves (logit_bias, penalties) get
+  their own raw values; with 64 + that many from the cards, every token outside the list ranks below at least 64 unmoved ones,
+  so the draw is the same token as from the whole row (seeded replies checked word for word). Sampled writing (temperature
+  0.7) 6–14 % faster, now as fast as greedy (`Q4E_PICK_TOP=0`: the whole row as before).
+- **Serving.** `m5n --serve` speaks the line protocol of our `engine-q4e` (`src/q4e_serve.cpp`, from `engine-q4e`; since 21 Dec with the picker's card path above): one
   conversation, prefix reuse through snapshots of the recurrent states. `serve/m5n_server.py` is an OpenAI-compatible server in
   front of it: the GGUF's own Jinja chat template, llama.cpp's tokenizer as a resident process (`serve/m5n_tok.cpp`),
   `[THINK]` as `reasoning_content`, `[TOOL_CALLS]name[ARGS]{...}` as tool calls, and llama-server's `/health`, `/props`,
@@ -182,6 +195,9 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | `M5N_ATTNL`, `M5N_DIDX` | 2, 1 | writing past 2,048 positions: the attention over the indexer's list only (2: `k_attn_el` + `k_attn_vx`; 1: `k_attn_vl`, one kernel; 0: `k_attn_sc` + `k_attn_v` over every position), the indexer's scores with `k_idx_score_T3` (0: `k_idx_score`). The same bits; `bench/mb_dec.cu` checks and times them on one card |
 | `M5N_IDX2`, `M5N_TKL`, `M5N_IDXSPLIT` | 2, 2, 8192 | reading: the indexer's scores with a thread a key (`k_idx_score_T3`; 1: a warp a key, 0: the first kernel), its top-2,048 from a sample's candidates (`k_topk_list_T2`; 1: four radix passes over all scores), each card listing half of a chunk's tokens from this position on (0: both cards all). The same bits; `bench/mb_idx.cu` checks and times them on one card |
 | `M5N_MV3`, `M5N_ROUTER2` | 1, 1 | writing: matrix x vector with x through L1 (+2.9 %), the router's top-10 merged by one warp (the same picks); 0: the first kernels |
+| `Q4E_PICK_TOP` | 1 | a sampled pick from the cards' top-k (`k_top_keys`) instead of the whole logits row on the host: the same token |
+| `M5N_LOOKUP` | 0 (`run_server.sh`) | the server: prompt-lookup drafts checked in windows of up to 4 (3: up to 3 drafts); the same answers, but they pay only on quoting |
+| `M5N_MVTQ_R` | 4 | rows a warp of the windows' Q8_0 mat-vecs from 1024 rows (2: the first setting) |
 | `M5N_Q8`, `M5N_MVQG`, `M5N_MVQ_MID` | 1, 1, 1024 | the Q8_0 upload: dense weights kept Q8_0 on the cards (0: rounded to BF16 at load, the BF16 kernels; 70–72 instead of 90 tok/s); two chunks a lane loaded ahead (2; the same bits, no faster); 4 rows a warp from this many rows, else 2 (from `bench/mb_q8.cu`) |
 | `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |
 | `M5N_XCHG=host` | P2P | the exchange through mapped host memory |

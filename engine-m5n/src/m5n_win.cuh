@@ -96,26 +96,34 @@ __global__ void __launch_bounds__(256) k_mvTq(const int8_t* __restrict__ Q, cons
     for (int r = 0; r < RPW; ++r)
 #pragma unroll
         for (int t = 0; t < T; ++t) s[r][t] = 0.f;
-#pragma unroll 2
+    // 21 Dec (evening): each 4-column piece of x loaded once for all RPW rows (it was loaded again for every row: 8 bytes of L1
+    // a weight at T = 4); every (row, t) sum still gets its fmaf in column order
     for (int c = lane; c < nc16; c += 32) {
+        uint4 q[RPW];
+        float e[RPW], f[RPW];
 #pragma unroll
         for (int r = 0; r < RPW; ++r) {
             const bool in = r0 + r < nrows;
-            const uint4 q = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            q[r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
             const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
-            const float e = d * 0.00390625f, f = d * -32896.f;
-            const uint32_t a[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+            e[r] = d * 0.00390625f, f[r] = d * -32896.f;
+        }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float w0 = q8w(a[i], 0, e, f), w1 = q8w(a[i], 1, e, f), w2 = q8w(a[i], 2, e, f), w3 = q8w(a[i], 3, e, f);
+        for (int i = 0; i < 4; ++i) {
+            float4 xx[T];
+#pragma unroll
+            for (int t = 0; t < T; ++t) xx[t] = __ldg((const float4*) (x + (size_t) t * ldx) + 4 * c + i);
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const uint32_t a = (i == 0 ? q[r].x : i == 1 ? q[r].y : i == 2 ? q[r].z : q[r].w) ^ 0x80808080u;
+                const float w0 = q8w(a, 0, e[r], f[r]), w1 = q8w(a, 1, e[r], f[r]), w2 = q8w(a, 2, e[r], f[r]), w3 = q8w(a, 3, e[r], f[r]);
 #pragma unroll
                 for (int t = 0; t < T; ++t) {
-                    const float4 xx = __ldg((const float4*) (x + (size_t) t * ldx) + 4 * c + i);
                     float v = s[r][t];
-                    v = fmaf(w0, xx.x, v);
-                    v = fmaf(w1, xx.y, v);
-                    v = fmaf(w2, xx.z, v);
-                    v = fmaf(w3, xx.w, v);
+                    v = fmaf(w0, xx[t].x, v);
+                    v = fmaf(w1, xx[t].y, v);
+                    v = fmaf(w2, xx[t].z, v);
+                    v = fmaf(w3, xx[t].w, v);
                     s[r][t] = v;
                 }
             }

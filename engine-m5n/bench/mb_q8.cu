@@ -48,11 +48,14 @@ static void mv_bf(const uint16_t* W, int cols, int rows, const float* x, float* 
     else k_mv3<1, 4><<<g, 256>>>(W, cols, rows, x, y, 0, 0);
 }
 static void mv_q8(const int8_t* Q, const uint16_t* S, int cols, int rows, const float* x, float* y, int act = 0, int acc = 0, int unr = 4) {
-    const int r = rpw_of(rows), g = (rows + 8 * r - 1) / (8 * r);
-    if (r == 4) k_mv3q<4, 4><<<g, 256>>>(Q, S, cols, rows, x, y, act, acc);
-    else if (r == 2) k_mv3q<2, 4><<<g, 256>>>(Q, S, cols, rows, x, y, act, acc);
-    else if (unr == 8) k_mv3q<1, 2><<<g, 256>>>(Q, S, cols, rows, x, y, act, acc);
-    else k_mv3q<1, 4><<<g, 256>>>(Q, S, cols, rows, x, y, act, acc);
+    (void) unr;   // the engine's rule (mvq): 4 rows a warp from 1024 rows, else 2
+    if (rows >= 1024) k_mv3q<4, 1><<<(rows + 31) / 32, 256>>>(Q, S, cols, rows, x, y, act, acc);
+    else k_mv3q<2, 1><<<(rows + 15) / 16, 256>>>(Q, S, cols, rows, x, y, act, acc);
+}
+// a window's T vectors (x rows ldx = cols, y rows ldy = rows), R rows a warp
+template <int T, int R>
+static void mvTq_tr(const int8_t* Q, const uint16_t* S, int cols, int rows, const float* x, float* y) {
+    k_mvTq<T, R><<<(rows + 8 * R - 1) / (8 * R), 256>>>(Q, S, cols, rows, x, cols, y, rows, 0, 0);
 }
 // any RPW x G (timing and bits against the default)
 template <int R, int G>
@@ -79,6 +82,7 @@ int main(int argc, char** argv) {
     std::uniform_real_distribution<float> sd(0.0005f, 0.03f);
     int bad = 0;
     double tb_all = 0, tq_all = 0, tbest_all = 0;
+    double tw_all[5][5] = {};
     printf("%-10s %7s %6s | %-18s | %9s %9s %6s\n", "matrix", "rows", "cols", "bits (A, B)", "bf16 us", "q8 us", "x");
     for (const Shape& sh : shapes) {
         const int rows = sh.rows, cols = sh.cols, nb = cols / 32;
@@ -150,27 +154,31 @@ int main(int argc, char** argv) {
         CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&tq, e0, e1));
         tb = tb * 1000.f / reps, tq = tq * 1000.f / reps;
         (void) tq8;
-        // every RPW x G: the default's bits, and its time
-        mv_q8(dq, ds[1], cols, rows, dx, y1); get(y1, a);
+        // windows: k_mvTq<T, R>, each vector the single path's bits, its time against T single products
         std::string var;
         float best = tq;
         char bestn[16] = "def";
-        auto tryv = [&](const char* nm, auto fn) {
-            fn(); get(y2, b);
-            if (memcmp(a.data(), b.data(), rows * 4) != 0) { ++bad; var += std::string(" ") + nm + ":DIFFERENT"; return; }
-            float t = 0;
+        auto tryw = [&](int T, int R, auto fn) {
+            fn(); get(y1, a);
+            bool same = true;
+            for (int t = 0; t < T && same; ++t) {
+                mv_q8(dq, ds[1], cols, rows, dx + (size_t) t * cols, y2); get(y2, b);
+                same = memcmp(a.data() + (size_t) t * rows, b.data(), (size_t) rows * 4) == 0;
+            }
+            float tw = 0;
             CK(cudaEventRecord(e0));
             for (int i = 0; i < reps; ++i) fn();
-            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&t, e0, e1));
-            t = t * 1000.f / reps;
-            char buf[48];
-            snprintf(buf, sizeof buf, " %s %.1f", nm, t);
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1)); CK(cudaEventElapsedTime(&tw, e0, e1));
+            tw = tw * 1000.f / reps;
+            tw_all[T][R] += tw;
+            char buf[64];
+            snprintf(buf, sizeof buf, " T%dR%d %.1f (%.2f)%s", T, R, tw, tw / (T * tq), same ? "" : ":DIFFERENT");
             var += buf;
-            if (t < best) best = t, snprintf(bestn, sizeof bestn, "%s", nm);
+            bad += !same;
         };
-#define V(R, G) tryv(#R "x" #G, [&] { mvq_rg<R, G>(dq, ds[1], cols, rows, dx, y2); })
-        V(1, 1); V(1, 2); V(1, 4); V(2, 1); V(2, 2); V(2, 4); V(4, 1); V(4, 2); V(4, 4); V(8, 1); V(8, 2);
-#undef V
+#define W(T, R) tryw(T, R, [&] { mvTq_tr<T, R>(dq, ds[1], cols, rows, dx, y1); })
+        W(2, 2); W(2, 4); W(3, 2); W(3, 4); W(4, 2); W(4, 4);
+#undef W
         tb_all += tb, tq_all += tq, tbest_all += best;
         char okc[64];
         snprintf(okc, sizeof okc, "%s, %s", ok[0] ? "same" : "DIFFERENT", ok[1] ? "same" : "DIFFERENT");
@@ -182,6 +190,9 @@ int main(int argc, char** argv) {
     }
     printf("\nall shapes once: bf16 %.0f us, q8 %.0f us (x %.2f), q8 best each %.0f us (x %.2f)\n", tb_all, tq_all, tb_all / tq_all,
            tbest_all, tb_all / tbest_all);
+    for (int T = 2; T <= 4; ++T)
+        printf("windows T %d: R2 %.0f us, R4 %.0f us, against %d single products %.0f us (%.2f / %.2f)\n", T, tw_all[T][2], tw_all[T][4], T,
+               T * tq_all, tw_all[T][2] / (T * tq_all), tw_all[T][4] / (T * tq_all));
     printf(bad ? "mb_q8: %d checks DIFFERENT\n" : "mb_q8: every check the same bits\n", bad);
     return bad != 0;
 }

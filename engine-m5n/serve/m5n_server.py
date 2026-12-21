@@ -17,6 +17,7 @@ client (our node and bridge) asks: /health (loaded: false while the engine loads
   tool call. EOS (</s>) ends it.
 - Effort: reasoning_effort or chat_template_kwargs.reasoning_effort; none / minimal / low -> low, medium / high -> high,
   xhigh / max -> max; none given: M5N_EFFORT (high, the template's own default).
+- Drafts: M5N_LOOKUP=3 has the engine verify prompt-lookup drafts (the conversation's own earlier tokens) in windows of up to 4.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: M5N_TEMP (0.7) and M5N_TOP_P (0.95).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
 - Pictures (--mmproj, 20 Dec): data: URLs; m5n_vis encodes them on the CPU (cached by hash), the engine reads them by GENI
@@ -44,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 def ctx_arg(s):
     """-c: a count of positions, or 128k / 256k / 512k (k = 1024). Tested: 128k (the default), 256k, 512k; each position takes
-    ~13 KB on each card from the expert slots (128k leaves 36 % of the experts in VRAM, 256k 31 %, 512k 19 %)"""
+    ~13 KB on each card from the expert slots (with the Q8_0 upload 128k leaves 45 % of the experts in VRAM, 256k 39 %, 512k 28 %)"""
     t = s.strip().lower()
     n = int(t[:-1]) * 1024 if t.endswith("k") else int(t[:-1]) * 1048576 if t.endswith("m") else int(t)
     if not 8192 <= n <= 524288:
@@ -77,6 +78,7 @@ EFFORT = {"none": "low", "off": "low", "minimal": "low", "low": "low", "medium":
           "max": "max", "maximum": "max"}
 EFFORT_DEFAULT = os.environ.get("M5N_EFFORT", "high")
 TEMP_DEFAULT = float(os.environ.get("M5N_TEMP", "0.7"))
+LOOKUP = int(os.environ.get("M5N_LOOKUP", "0"))   # drafts a window from the conversation itself (0: none; 3: a window of 4)
 TOP_P_DEFAULT = float(os.environ.get("M5N_TOP_P", "0.95"))
 KEEPALIVE_SECONDS = 15
 QUEUE_SECONDS = 3600
@@ -339,6 +341,8 @@ LOCK = threading.Lock()
 class Engine:
     def __init__(self):
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if A.mmproj else [])
+        if LOOKUP > 0:   # 21 Dec: prompt-lookup drafts verified in windows of up to 4 tokens (the same tokens, faster on repeats)
+            cmd += ["--lookup", str(LOOKUP)]
         print("m5n_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
         self.q = queue.Queue()

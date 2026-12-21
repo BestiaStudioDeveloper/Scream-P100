@@ -63,7 +63,7 @@ fi
 MODEL=${MODEL:-fnx}
 case $MODEL in fnx|q35) ;; *) echo "build.sh: MODEL=$MODEL: fnx (Qwen3.8-Flash-Next) or q35 (Qwen4-35B-A3B)" >&2; exit 1;; esac
 if [ "$V4X" = 1 ] && [ "$MODEL" != fnx ]; then
-  echo "build.sh: --4x builds Flash-Next only (MODEL=fnx): engine-4x/'s patches were not tried with MODEL=$MODEL" >&2; exit 1
+  echo "build.sh: --4x builds Flash-Next only (MODEL=fnx): on four cards Qwen4-35B-A3B's down experts split 128 columns a card, half a block of the K-quants most of its files use" >&2; exit 1
 fi
 ARCH=60
 [ "$P5000" = 1 ] && ARCH=61

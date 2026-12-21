@@ -104,6 +104,10 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026:** 🌀 **Mistral 5 Nano: pick the context.** The server takes `-c 128k` (the default), `256k` or `512k` (or a count
+  of positions up to 524,288) and refuses more with a clear message; the measured numbers for each are in
+  [engine-m5n/README.md](../engine-m5n/README.md#context-sizes).
+
 - **20 Dec 2026 (late evening):** 🔆 **Muse Glimmer 1.5 writes 48 tok/s, 🌀 Mistral 5 Nano 70-71.**
   - **Nano up to 512k.** The model is trained for 1M; 128k was our choice, since each position takes ~13 KB on each card from
     the expert slots. 256k leaves 31 % of the experts in VRAM, 512k 19 %. Through the server at 125 W a 223,936-token document

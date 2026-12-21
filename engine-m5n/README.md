@@ -1,0 +1,192 @@
+# engine-m5n — Mistral 5 Nano on two Tesla P100
+
+Our own engine for Mistral AI's **Mistral 5 Nano** preview (`NemoChonk-Nano-95B-A7B-Preview`: 95.2B parameters, 6.7B active,
+512 experts a MoE layer in MXFP4, gated-delta-product and MQA layers, three hyper-connection streams, a multi-token-prediction
+head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork; the model's math follows llama.cpp's
+`src/models/nemochonk.cpp`, written from its description.
+
+## Status (20 Dec 2026, two P100 at 125 W)
+
+| | |
+|---|---|
+| Output | the same as llama.cpp within float error: prompt logits mean KL 0.0001–0.0016 against llama.cpp `b8cf501a3` (CPU), the same top-1 on 152/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document, past the indexer's 2,048 keys) |
+| Writing | **70–71 tok/s** one token at a time (code, 128 tokens) with the host CPU at its full clock (66–70 before CUDA graphs and the token table in RAM, 20 Dec evening), 55–59 under a powersave governor (see [Host CPU clock](#host-cpu-clock)); after a 4,198-token prompt ~53, after a 33,577-token one 39–43 |
+| Reading | prompts in chunks of 2,048, read layer by layer in groups of 4 chunks: from empty expert slots a 4,198-token prompt at **717 tok/s** (551 chunk by chunk) and a 33,577-token one at **642 tok/s** (532); through the server a 16,951-token document at 673 (533 chunk by chunk). A conversation's next turn reads only its new tokens. (The 665 / ~600 given before 20 Dec evening were measured with the prompt's experts already in the VRAM slots from an earlier run of the same prompt.) |
+| Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: 128k leaves 36 % of the experts in VRAM, 256k 31 %, 512k 19 %. Through the server at 125 W: a 223,936-token document read in 552 s (406 tok/s) and a 459,080-token one in 27.6 min (277 tok/s), both with two facts hidden at 5 % and 60 % found; writing at those depths 33 and 22 tok/s. Long reads are bound by the indexer, which scores every earlier position (quadratic). 1M would need the K/V split across the cards |
+| Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
+| Not yet | MTP drafts in the server (the head works and is exact, but its drafts do not pay off yet: see below), several conversations at once |
+
+## How it works
+
+- **Every layer on both cards.** GDP heads 12 / 12, MQA query heads 8 / 8 (the single K/V head and the indexer on both), every
+  FFN's hidden width halved (dense, shared expert, experts), `latent_up` split by its input, the output vocabulary halved.
+  Partial sums meet in 8-byte words (a count and the float) written card to card over P2P (probed at start; mapped host memory
+  otherwise): both cards add card 0's + card 1's, so both hold the same bits.
+- **Experts that do not fit.** 48 GB of experts: each card keeps its half of every expert in page-locked RAM on its own NUMA node
+  and 40–46 % of them in VRAM slots under one LRU (both cards take the same decisions from the same picks). The router reads the
+  block's input before the mixer (the model's shortcut), so a missing half is on its way while the mixer runs; the router, the
+  latent down projection and the routed experts run on a second stream beside the mixer, the resident halves at once.
+- **Attention at depth.** The scores of all 8 query heads of a key in one warp over many blocks, the V sum only over the indexer's
+  2,048 positions in order, and the indexer's top-2,048 by a multi-block radix select past 8k: the same bits as one block a
+  head, and writing after 33k tokens twice as fast (21 -> 43 tok/s).
+- **MXFP4 without a table.** A nibble goes straight to f32 bits (magnitude into exponent/mantissa, the sign to bit 31) against x
+  scaled by 2^100, so every product is exact and every sum is the table version's times a power of two: the same bits, no
+  conversion instruction. All sums are f32 in a fixed order (a warp a row, then one shuffle tree).
+- **Prompts in chunks.** Dense matrices through cuBLAS SGEMM (BF16 widened to f32), the experts as an MXFP4 GEMM layer by layer
+  (32 sums a thread) with the halves not in VRAM copied over PCIe, GDP's recurrence and attention token by token in the
+  one-token path's arithmetic (2 query heads a block share each K/V row; the indexer reads each key row once for 8 queries). The same KL against llama.cpp as reading one token at a time; the last chunk leaves its experts in the VRAM slots.
+- **Prompts layer by layer** (`M5N_LM`, 20 Dec). A chunk of 2,048 tokens picks nearly every expert of a layer, so reading
+  chunk after chunk copied ~70 % of all expert halves over PCIe again for every chunk. Now a group of up to 4 chunks goes
+  through block l chunk by chunk before block l + 1: a block's missing halves are copied once a group, into the VRAM slots,
+  and the group's other chunks find them there. Each chunk keeps its HC streams and next reads (5 rows of 3,072 floats a token)
+  between blocks in slots borrowed from the end of the expert pool for the group, given back empty afterwards. As soon as the
+  first chunk has run block l, block l + 1's picks for it are known (the router reads the block's input before the mixer), so
+  those halves are copied on their own stream while the group's other chunks still run block l (`M5N_LM_PF`). Snapshots for
+  prefix reuse that fall inside a group are written block by block as their chunk passes. The same kernels on the same rows
+  in the same order: the same bits as chunk by chunk (checked with `cmp` on the logits and written tokens at 4k and 33k, and
+  through the server: the same answers).
+- **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
+  logits). The MTP head (`blk.40`) drafts for them exactly (the written tokens never change), but on these two cards a window
+  costs ~2.3 tokens' time and the drafts are accepted 58 % of the time on code and far less on prose, so it is off by default.
+- **Serving.** `m5n --serve` speaks the line protocol of our `engine-q4e` (`src/q4e_serve.cpp`, copied unchanged): one
+  conversation, prefix reuse through snapshots of the recurrent states. `serve/m5n_server.py` is an OpenAI-compatible server in
+  front of it: the GGUF's own Jinja chat template, llama.cpp's tokenizer as a resident process (`serve/m5n_tok.cpp`),
+  `[THINK]` as `reasoning_content`, `[TOOL_CALLS]name[ARGS]{...}` as tool calls, and llama-server's `/health`, `/props`,
+  `/slots`, `/tokenize`, `/apply-template`.
+- **Pictures** (`--mmproj`). `data:` URL pictures in the messages go to `serve/m5n_vis`, llama.cpp's mtmd with the model's
+  Pixtral-style encoder on the CPU (the cards hold the model): a picture becomes its encoder rows (each row of patches, then an
+  `[IMG_BREAK]` row) and `[IMG_END]`. The server puts a run of `[IMG]` tokens in its place and sends the rows with q4e's GENI
+  request; the engine reads a picture cell's row as that position's input vector. Each picture is encoded once (cached by its
+  hash, and `img_keys` let a later turn's prefix match it). `--vis-max-tokens` (1024) scales big pictures down, since the CPU
+  encode takes about 60 ms a row.
+
+## Requirements
+
+- Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
+  (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB.
+- The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59.9 GB; MXFP4 experts, BF16 dense) from
+  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on Hugging Face, under the Mistral 5 Ecosystem Open-Weight License. For
+  pictures also `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (1.83 GB, the same repository).
+- For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
+  llama.cpp's `gguf-py`, `jinja2` and `numpy`.
+
+## Build
+
+```bash
+bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; waits while free RAM is low)
+L=/path/to/llama.cpp
+g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/serve/m5n_tok engine-m5n/serve/m5n_tok.cpp \
+    -L$L/build/bin -lllama -Wl,-rpath,$L/build/bin
+g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -I$L/tools/mtmd -o engine-m5n/serve/m5n_vis engine-m5n/serve/m5n_vis.cpp \
+    -L$L/build/bin -lmtmd -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin   # pictures (a CPU build of llama.cpp is enough)
+g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump engine-m5n/ref/ref_dump.cpp \
+    -L$L/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin
+```
+
+## Run
+
+```bash
+# an OpenAI-compatible server on :8080 (loads in ~2 minutes); -c 128k, 256k or 512k (see "Context sizes" below)
+PY=python3 bash engine-m5n/serve/run_server.sh --model /data/NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+    --alias mistral5-nano --host 127.0.0.1 --port 8080 -c 128k \
+    --mmproj /data/mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf      # (optional: pictures)
+python3 engine-m5n/serve/test_picture.py 8080 picture.jpg               # a picture, then the next turn
+# the test program: token ids (int32) in, greedy tokens out
+engine-m5n/m5n --model NANO.gguf --tokens prompt.bin --gen 64 [--dump DIR] [--ctx 8192]
+```
+
+### Context sizes
+
+`-c` takes `128k` (the default), `256k` or `512k` (or a count of positions from 8,192 to 524,288). Every position takes ~13 KB
+on each card (K/V and the indexer's keys, the same on both cards) from the expert slots, so a longer context leaves fewer
+experts in VRAM and writes a little slower. Measured at 125 W:
+
+| `-c` | Experts in VRAM | Writing, short prompt | Long prompts |
+|---|---|---|---|
+| `128k` | 36 % | 70–71 tok/s (warm slots) | a 33,577-token prompt read at 642 tok/s from empty slots, then 39–43 tok/s writing |
+| `256k` | 31 % | 54 tok/s (the first answer after loading, empty slots) | 65,536 tokens read in 109 s and 131,072 in 262 s (test program); through the server a 223,936-token document in 552 s (406 tok/s), then 33 tok/s writing |
+| `512k` | 19 % | 43 tok/s (the first answer after loading, empty slots) | through the server a 459,080-token document in 27.6 min (277 tok/s), then 22 tok/s writing |
+
+Both server documents had two facts hidden at 5 % and 60 % of the text; the model found both. Long reads slow down because the
+indexer scores every earlier position for each new token. The model is trained for 1M (1,048,576), which would need the K/V
+split across the cards.
+
+## Checking a change
+
+```bash
+bash engine-m5n/tools/test_ref.sh NANO.gguf                 # llama.cpp's reference for tools/prompts/*.txt (CPU)
+GEN=64 bash engine-m5n/tools/test_m5n.sh NANO.gguf c_code   # KL, top-1 and the text against the reference
+GEN=64 bash engine-m5n/tools/sweep.sh NANO.gguf c_code "old;dec=1"   # one load, several kernel settings, cmp of their logits
+```
+
+A change meant to keep the bits shows "the same logits" in `sweep.sh`; one that changes the order of a sum is checked by KL
+and top-1 on all four prompts (`d_long` with `LAST=64`).
+
+Reading speed from a cold cache is compared in one process, every run from empty expert slots (separate processes vary by
+±10 %: the CPU clock comes up only seconds after the cards start). Layer by layer the test program writes the logits of a
+group's last chunk only, so give `LAST`:
+
+```bash
+M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO.gguf d_long "x;lm=1;lm=4;lm=4,lp=0"
+```
+
+## Switches
+
+| Variable | Default | What it does |
+|---|---|---|
+| `M5N_CHUNK` | 0 (test program), 2048 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
+| `M5N_LM`, `M5N_LM_PF` | 4, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits); the next block's experts copied while the group's other chunks run (0: off) |
+| `M5N_POOL` | 1 | card 1's work on one thread bound to its NUMA node once (0: a new thread a token, as before; writing 1–9 % slower, the same logits) |
+| `M5N_GRAPHS`, `M5N_EMB_RAM` | 1, 1 | the one-token path as CUDA graphs a card between the host's expert decisions and the attentions (+1.9 %; 0: launched one by one); the token table (1.6 GB) copied out of the model file's mapping at load, so a new token's row is no page fault between two tokens (0.69 -> 0.13 ms of idle cards a token; writing 69.5 with jitter -> 70.7 steady) |
+| `M5N_READ_POWER` | off (the engine and `run_server.sh` leave the power limits as you set them) | opt-in, e.g. `185:2048`: the cards' power limit while a long prompt is read (`sudo -n nvidia-smi -pl`) |
+| `M5N_PF_GEMM` | 2 | the chunk's experts as a GEMM (2: 32 sums a thread; 1: the first version, the same bits); 0: the one-token path's bits |
+| `M5N_OVL` | 1 | a MoE block's router, latent down and routed experts on a second stream beside the mixer (they need only the block's input) |
+| `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT`, `M5N_IDX2` | 1, 1, 1, 2, 1 | the faster attention and indexer top-k when writing, the chunk's GDP steps, attention (2 query heads a block) and indexer scores; 0 (or 1 for `M5N_ATTNT`): the first kernels. All of them keep the bits |
+| `M5N_MV3`, `M5N_ROUTER2` | 1, 1 | writing: matrix x vector with x through L1 (+2.9 %), the router's top-10 merged by one warp (the same picks); 0: the first kernels |
+| `M5N_VIS_THREADS`, `M5N_VIS_MAX_TOKENS` | 14, 1024 | the server's picture encoder: CPU threads, a picture's most rows |
+| `M5N_XCHG=host` | P2P | the exchange through mapped host memory |
+| `M5N_SNAPS`, `M5N_SNAP_EVERY` | 12, 4096 | snapshots of the recurrent states for prefix reuse |
+| `M5N_MTP=0` | head loaded (`run_server.sh`: 0) | skip the MTP head (saves ~265 MB VRAM for expert slots, and 1.7 GB RAM) |
+| `M5N_EFFORT`, `M5N_TEMP`, `M5N_TOP_P` | high, 0.7, 0.95 | the server's defaults when a request sets none |
+| `M5N_WIN`, `M5N_DRAFTS`, `M5N_MTP_K`, `M5N_SWEEP`, `M5N_OLD` | – | the test program: verify windows, known drafts, MTP drafts, several runs, phase 1 kernels |
+| `M5N_PICK_TRACE=FILE` | – | the test program: card 0 writes each MoE layer's picks (for `tools/sim_cache*.py`) |
+
+Tried and left off (each keeps the bits; measured on 20 Dec, kept for later machines):
+
+| Variable | What it does | Why it is off |
+|---|---|---|
+| `M5N_PREFETCH=1` | the next MoE block's router on this block's streams, its predicted halves copied in a block ahead | demand misses halved (87.6 → 94.1 % hits), writing the same: the copies do not bound it. Again on 20 Dec evening at full CPU clock: 96.5 % hits, 68.6 against 69.9 tok/s (the extra router work costs more than the misses it saves) |
+| `M5N_DEVCACHE=1` | the expert cache decided on the card (`k_cache_pick`, `k_cache_copy` reading the page-locked RAM through the mapping), no host between the router and the experts | 60.7 against 66.3 tok/s: the pick kernel (17 µs a layer) and two more launches lengthen the expert path each MoE block waits for |
+| `M5N_DN128=1` | the chunk's DOWN experts with 128-row tiles (twice the blocks) | 648 tok/s either way |
+| `M5N_BAL=1`, `M5N_PF_RES=1` | equal chunks; the chunk's resident experts first | slower (the last chunk warms the cache; the copies overlap less) |
+| `M5N_MVU=8/12/16`, `M5N_MVB=64/128` | writing: the short matrix x vector products unrolled deeper, or in smaller blocks | within the noise (±1 %) |
+
+Cold reads, 125 W, from empty expert slots each run (`M5N_SWEEP_COLD=1`, one process, so the CPU clock is up in every run):
+
+| Prompt | chunk by chunk | groups of 8, no prefetch | groups of 8 with `M5N_LM_PF` | groups of 4 |
+|---|---|---|---|---|
+| 4,198 tokens, chunks of 2,048 | 551 tok/s | 666 | 717 | (the whole prompt is one group) |
+| 4,198 tokens, chunks of 1,024 | 421 | 612 | 634 | |
+| 33,577 tokens, chunks of 2,048 | 532 | | 647 | 642 |
+
+On the traces of `M5N_PICK_TRACE`, ARC beats the engine's LRU by 0.1–0.6 points of hit rate and LRU-2 loses; only Belady's
+optimum (the future known) would reach 94–96 %.
+
+## Host CPU clock
+
+The host thread of each card waits on its card between kernel launches and at each MoE block's router, so a powersave
+governor keeps its core near the floor. On our Xeon Bronze 3106 (1.7 GHz, no turbo) intel_pstate's floor (`min_perf_pct`
+47 = 0.8 GHz) gave 58.95 tok/s and the full clock 67.36 (1,024 tokens of code, the same tokens). `tools/cpu_clock_while_busy.py`
+raises `min_perf_pct` to 100 while a card works and puts the floor back after 60 s of rest (a systemd unit is in its header);
+`performance` as the governor does the same all the time.
+
+## Files
+
+`src/m5n.cu` (loader, both cards, the token / chunk / window paths, serving), `src/m5n_kern.cuh` (one-token kernels),
+`src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_power.hpp` (read power, from
+`engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture encoder `m5n_vis.cpp`, tests; `test_lm.py`: a long document twice, the second going back to a snapshot), `tools/`
+(reference, comparison, sweeps; `trace_gaps.py` and `trace_tokens.py` read `nvprof --print-gpu-trace --csv` files: a chunk
+read's idle gaps, the last tokens' timeline; `trace_timeline.py` and `trace_idle.py` the same for writing: each card's busy
+and idle time a token, each kernel's time alone on the card, and the idle gaps by the kernels around them; `sim_cache*.py`
+replay a pick trace through cache policies;
+`cpu_clock_while_busy.py`), `bench/mb_gemm.cu` (cuBLAS FP32 / FP16 on a chunk's biggest GEMM).

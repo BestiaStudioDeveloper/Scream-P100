@@ -7,6 +7,7 @@
 #   PF_JOB=64 bash build.sh                         # the default until 17 Nov 2026: prompt-path jobs of 64 rows
 #   MODEL=q35 bash build.sh                         # Qwen4-35B-A3B's engine (build-q35/split/strata-split-2)
 #   bash build.sh --32g                             # the low-RAM engine (32 GB and 64 GB modes), build-32g/split/strata-split-2
+#   bash build.sh --p5000                           # two Quadro P5000 (sm_61), build-p5000/split/strata-split-2 (MODEL=q35: build-q35-p5000/)
 #
 # --32g: a fresh copy of engine/ in build-32g/engine-32g with engine-32g/'s patches applied (FNX_SSD_EXPERTS: the experts the
 # cards do not hold come from the model's files through a RAM tier; the fast UD-Q4_K_XL's 32 GB mode and the exact
@@ -19,6 +20,8 @@
 # build/ stay as they are. Needs python3. Its binary may call CUDA's peer-access functions (FNX_PEER: the decode windows' sums
 # pushed card to card when a start probe passes, else the host exchange; FNX_PF_PEER=1: the prompt path's too), so for it the
 # check below lists them instead of refusing them.
+# --p5000: the same engine built for two Quadro P5000 (sm_61, docs/GUIDE.md#two-quadro-p5000-16-gb) into build-p5000/. The kernels are the P100's
+# with native DP4A where sm_61 has it; the P100 build (default) is unchanged.
 #
 # Environment:
 #   PF_JOB    rows of one expert per prompt-path job, a compile-time constant: 96 (default: our production for all three
@@ -41,18 +44,30 @@ set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 V32=0
 V4X=0
+P5000=0
 case "${1:-}" in
   --32g) V32=1 ;;
   --4x) V4X=1 ;;
+  --p5000) P5000=1 ;;
   "") ;;
-  *) echo "build.sh: unknown option $1 (--32g or --4x)" >&2; exit 1 ;;
+  *) echo "build.sh: unknown option $1 (--32g, --4x or --p5000)" >&2; exit 1 ;;
 esac
+if [ "$V32" = 1 ] && [ "$P5000" = 1 ]; then
+  echo "build.sh: --32g and --p5000 are separate builds (the low-RAM engine's patches are the P100's)" >&2
+  exit 1
+fi
+if [ "$V4X" = 1 ] && { [ "$V32" = 1 ] || [ "$P5000" = 1 ]; }; then
+  echo "build.sh: --4x is a separate build (four P100, sm_60)" >&2
+  exit 1
+fi
 MODEL=${MODEL:-fnx}
 case $MODEL in fnx|q35) ;; *) echo "build.sh: MODEL=$MODEL: fnx (Qwen3.8-Flash-Next) or q35 (Qwen4-35B-A3B)" >&2; exit 1;; esac
 if [ "$V4X" = 1 ] && [ "$MODEL" != fnx ]; then
   echo "build.sh: --4x builds Flash-Next only (MODEL=fnx): engine-4x/'s patches were not tried with MODEL=$MODEL" >&2; exit 1
 fi
-if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
+ARCH=60
+[ "$P5000" = 1 ] && ARCH=61
+if [ "$V32" = 1 ]; then B=${B:-$HERE/build-32g}; elif [ "$P5000" = 1 ] && [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35-p5000}; elif [ "$P5000" = 1 ]; then B=${B:-$HERE/build-p5000}; elif [ "$MODEL" = q35 ]; then B=${B:-$HERE/build-q35}; else B=${B:-$HERE/build}; fi
 CARDS=2
 if [ "$V4X" = 1 ]; then B=${B_4X:-$HERE/build-4x}; CARDS=4; fi   # the 4-card proof of concept
 JOBS=${JOBS:-8}
@@ -115,12 +130,12 @@ if [ "$V4X" = 1 ]; then
   say "UNVERIFIED PROOF OF CONCEPT: the 4-card engine's sources in $ENGINE (FF in units of $FF4X columns; checked on one machine only)"
 fi
 
-# --- configure and build (the production build: Release, sm_60, 2 cards, prompt-path jobs of 96 rows)
+# --- configure and build (the production build: Release, sm_60 or --p5000 sm_61, 2 cards, prompt-path jobs of 96 rows)
 cmake -S "$HERE" -B "$B" -DCMAKE_BUILD_TYPE=Release -DSCREAM_ENGINE_DIR="$ENGINE" \
   -DCMAKE_CUDA_COMPILER="$NVCC" -DCMAKE_CUDA_HOST_COMPILER="$HOSTCXX" -DCMAKE_CXX_COMPILER="$HOSTCXX" \
-  -DCMAKE_CUDA_ARCHITECTURES=60 -DSTRATA_SPLIT_ARCH=60 -DSTRATA_SPLIT_CARDS="$CARDS" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
+  -DCMAKE_CUDA_ARCHITECTURES="$ARCH" -DSTRATA_SPLIT_ARCH="$ARCH" -DSTRATA_SPLIT_CARDS="$CARDS" -DSTRATA_SPLIT_PF_JOB="$PF_JOB" -DSCREAM_MODEL="$MODEL" \
   -DSTRATA_GGML_DIR="$GG" ${CUDA:+-DCUDAToolkit_ROOT="$CUDA"}
-say "building with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
+say "building for sm_$ARCH with $JOBS jobs, prompt-path jobs of $PF_JOB rows (a full build took about 20 minutes on 2 x Xeon Bronze 3106; kernels_p2.cu alone about 17)"
 nice -n 10 cmake --build "$B" --target "strata-split-$CARDS" -j "$JOBS"
 
 # --- checks on the result

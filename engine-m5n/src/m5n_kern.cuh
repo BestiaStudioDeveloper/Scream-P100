@@ -1119,6 +1119,77 @@ __global__ void __launch_bounds__(256) k_mv3(const uint16_t* __restrict__ W, int
         }
     }
 }
+// ================================================================== 21 Dec: Q8_0 dense weights (ggml-org's re-upload of 18-19 Dec, #76)
+// A Q8_0 matrix on the card: q[rows][cols] int8 and s[rows][cols / 32] f16 scales (ggml's 34-byte blocks split in two arrays, so a
+// lane's 16 columns are one 16-byte load). A weight is d * q: exact in f32 (an 11-bit f16 significand times a 7-bit integer), the
+// value llama.cpp dequantizes. The Q8_0 order of a dot product (all Q8_0 kernels; bench/mb_q8.cu checks it against a host
+// emulation bit for bit): a lane takes chunks of 16 columns c = lane, lane + 32, .. in order, 16 fmaf a chunk in column order, then
+// warp_sum's shuffle tree.
+// A weight from its byte in one fmaf: byte u = q + 128 (v xor 0x80) put in bits 8..15 of 2^23 gives b = 2^23 + 256 u; with
+// e = d / 256 and f = -(2^15 + 128) d (both exact: a power of two, 257 x 2^7 x d), fmaf(b, e, f) = 2^15 d + u d - 2^15 d - 128 d
+// = q d before its one rounding, and q d is a float: exact.
+__device__ __forceinline__ float q8w(uint32_t v, int k, float e, float f) {
+    return fmaf(__int_as_float((int) __byte_perm(v, 0x4B000000u, 0x7504u | ((unsigned) k << 4))), e, f);
+}
+__device__ __forceinline__ float h16f(const uint16_t* p) { return __half2float(__ushort_as_half(__ldg((const unsigned short*) p))); }
+// 16 weights (one uint4 of q + 128 bytes) times x[0..16) onto t in column order
+__device__ __forceinline__ float q8dot16(uint4 q, float d, const float4* x4, float t) {
+    const float e = d * 0.00390625f, f = d * -32896.f;
+    const uint32_t a[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float4 xx = __ldg(x4 + i);
+        t = fmaf(q8w(a[i], 0, e, f), xx.x, t);
+        t = fmaf(q8w(a[i], 1, e, f), xx.y, t);
+        t = fmaf(q8w(a[i], 2, e, f), xx.z, t);
+        t = fmaf(q8w(a[i], 3, e, f), xx.w, t);
+    }
+    return t;
+}
+// y[r] = W[r] . x (+ y[r] if acc) with Q8_0 rows: RPW rows a warp; a lane's next G chunks of every row loaded before any is used
+// (the weight loads in flight together), then summed in chunk order. act 1: relu2c
+template <int RPW, int G>
+__global__ void __launch_bounds__(256) k_mv3q(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows,
+                                              const float* __restrict__ x, float* __restrict__ y, int act, int acc) {
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    if (r0 >= nrows) return;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+    const uint16_t* sc = S + (size_t) r0 * nb;
+    const float4* x4 = (const float4*) x;
+    float s[RPW];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) s[r] = 0.f;
+    for (int c0 = lane; c0 < nc16; c0 += 32 * G) {
+        uint4 q[G][RPW];
+        float d[G][RPW];
+#pragma unroll
+        for (int g = 0; g < G; ++g)
+#pragma unroll
+            for (int r = 0; r < RPW; ++r) {
+                const int c = c0 + 32 * g;
+                const bool in = r0 + r < nrows && c < nc16;
+                q[g][r] = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+                d[g][r] = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+            }
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            const int c = c0 + 32 * g;
+            if (c < nc16) {
+#pragma unroll
+                for (int r = 0; r < RPW; ++r) s[r] = q8dot16(q[g][r], d[g][r], x4 + 4 * c, s[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r) {
+        float v = warp_sum(s[r]);
+        if (lane == 0 && r0 + r < nrows) {
+            if (act == 1) v = relu2c(v);
+            y[r0 + r] = acc ? y[r0 + r] + v : v;
+        }
+    }
+}
 // the router's F32 rows stored as BF16 when every value is a BF16 (checked at load): k_mv_f32's order (a lane's chunks of 4), the same bits
 __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
                                                    float* __restrict__ y) {

@@ -12,6 +12,14 @@ __global__ void k_bf16_f32(const uint16_t* __restrict__ w, size_t n, float* __re
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
         out[i] = __uint_as_float((uint32_t) w[i] << 16);
 }
+// 21 Dec: a Q8_0 matrix (q, s: k_mv3q's layout) widened to f32, d * q exact; a thread 4 weights (n a multiple of 32)
+__global__ void k_q8_f32(const int8_t* __restrict__ q, const uint16_t* __restrict__ s, size_t n, float* __restrict__ out) {
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n / 4; i += (size_t) gridDim.x * blockDim.x) {
+        const uint32_t v = __ldg((const unsigned*) q + i) ^ 0x80808080u;
+        const float d = h16f(s + i / 8), e = d * 0.00390625f, f = d * -32896.f;
+        ((float4*) out)[i] = make_float4(q8w(v, 0, e, f), q8w(v, 1, e, f), q8w(v, 2, e, f), q8w(v, 3, e, f));
+    }
+}
 // y = relu2c(y) over n
 __global__ void k_relu2c(float* __restrict__ y, size_t n) {
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x) y[i] = relu2c(y[i]);

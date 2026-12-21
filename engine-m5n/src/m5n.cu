@@ -157,7 +157,9 @@ static CardPool g_pool;
 
 // ------------------------------------------------------------------ weights
 struct Mat16 {
-    uint16_t* d = nullptr;
+    uint16_t* d = nullptr;   // BF16 rows, or (21 Dec) Q8_0 rows as q (int8) + s (f16 scales a 32 columns): k_mv3q's layout
+    int8_t* q = nullptr;
+    uint16_t* s = nullptr;
     int rows = 0, cols = 0;
 };
 enum Kind { K_GDP, K_MQA };
@@ -288,6 +290,7 @@ struct Shared {   // page-locked mapped: the exchange slots and counters
     volatile unsigned* flag[NC];
 };
 
+static float h2f_host(uint16_t h);
 struct Model {
     GgufMin g;
     int nb = 0, nmoe = 0;
@@ -296,16 +299,31 @@ struct Model {
     Card cards[NC];
     Shared X{};
     const uint16_t* emb = nullptr;   // token_embd in the mapping
+    const uint8_t* emb8 = nullptr;   // 21 Dec: the re-upload's Q8_0 token table (rows of N / 32 blocks of 34 bytes), widened exactly
+    void emb_f32(int tok, float* d) const {
+        if (emb8) {
+            const uint8_t* r = emb8 + (size_t) tok * (N / 32) * 34;
+            for (int b = 0; b < N / 32; ++b) {
+                uint16_t h;
+                std::memcpy(&h, r + b * 34, 2);
+                const float s = h2f_host(h);
+                for (int j = 0; j < 32; ++j) d[b * 32 + j] = s * (float) (int8_t) r[b * 34 + 2 + j];
+            }
+            return;
+        }
+        const uint16_t* r = emb + (size_t) tok * N;
+        for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
+    }
     std::vector<int> moe_blocks;
     int mtp_il = -1;   // the MTP head's block (blk.40) when the GGUF has one and M5N_MTP is not 0; its experts at mi = nmoe
     explicit Model(const std::string& p) : g(p) {}
 };
 
 // #74 / #76: ggml-org's re-upload of the model (18-19 Dec, 53.4 GB) keeps the dense weights in Q8_0 instead of BF16 and a few
-// small F32 matrices (hc_*_mix, indexer.proj) in BF16; the MTP layer moved to its own mtp-*.gguf. The engine's kernels stay BF16 /
-// F32: Q8_0 is decoded at load (d * q, exact in f32) and rounded to the nearest BF16 (ties to even) where a BF16 matrix is staged,
-// kept exact where an F32 one is. The upload of 18 Dec 00:30 (revision 5b23cec, 59.9 GB) has the BF16 weights the numbers were
-// measured on.
+// small F32 matrices (hc_*_mix, indexer.proj) in BF16; the MTP layer moved to its own mtp-*.gguf. Since 21 Dec its Q8_0 matrices
+// stay Q8_0 on the cards (upmat, k_mv3q: the weights exact, about half the bytes); F32 ones are widened exactly; M5N_Q8=0 rounds
+// the Q8_0 weights to the nearest BF16 (ties to even) for the BF16 kernels instead. The upload of 18 Dec 00:30 (revision 5b23cec,
+// 59.9 GB) has BF16 dense weights and runs the BF16 kernels as before.
 static float h2f_host(uint16_t h) {
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
     uint32_t u;
@@ -328,7 +346,6 @@ static uint16_t f2bf_rne(float f) {
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40);   // NaN stays NaN
     return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
-static bool g_q8_rounded = false;   // some Q8_0 weights were rounded to BF16 (said once at load)
 // one element of a Q8_0 row (blocks of 32: an f16 scale, 32 int8)
 static inline float q8_0_at(const uint8_t* row, int64_t j) {
     const uint8_t* blk = row + (j >> 5) * 34;
@@ -350,7 +367,6 @@ static std::vector<uint16_t> bf16_rows_cols(const GTensor& t, int64_t r0, int64_
             const uint8_t* row = t.data + (size_t) (r0 + r) * rb;
             for (int64_t j = 0; j < nc; ++j) out[(size_t) r * nc + j] = f2bf_rne(q8_0_at(row, c0 + j));
         }
-        g_q8_rounded = true;
     } else
         throw std::runtime_error(t.name + " is neither BF16 nor Q8_0");
     return out;
@@ -394,6 +410,56 @@ static Mat16 up16(Card& K, const std::vector<uint16_t>& h, int rows, int cols) {
     CK(cudaMemcpy(m.d, h.data(), h.size() * 2, cudaMemcpyHostToDevice));
     return m;
 }
+// 21 Dec: a dense matrix stacked by rows from parts of GGUF tensors (rows [r0, r0 + nr), columns [c0, c0 + nc) of each). All parts
+// Q8_0 (the re-upload): kept Q8_0 on the card as stored (q + s, k_mv3q's layout; ~half the bytes of BF16, the weights exact);
+// otherwise BF16 (the 5b23cec upload as is; M5N_Q8=0: Q8_0 rounded to BF16, #76's first way)
+struct Part {
+    const GTensor* t;
+    int64_t r0, nr, c0, nc;
+};
+static bool g_q8 = true;
+static Mat16 upmat(Card& K, const std::vector<Part>& ps) {
+    bool q8 = g_q8;
+    int64_t rows = 0;
+    const int64_t cols = ps[0].nc;
+    for (const Part& p : ps) {
+        if (p.nc != cols) throw std::runtime_error(p.t->name + ": parts of different widths");
+        q8 = q8 && p.t->type == q4e::G_Q8_0 && p.c0 % 32 == 0 && p.nc % 32 == 0;
+        rows += p.nr;
+    }
+    if (!q8) {
+        std::vector<uint16_t> m;
+        m.reserve((size_t) rows * cols);
+        for (const Part& p : ps) {
+            const auto v = bf16_rows_cols(*p.t, p.r0, p.nr, p.c0, p.nc);
+            m.insert(m.end(), v.begin(), v.end());
+        }
+        return up16(K, m, (int) rows, (int) cols);
+    }
+    const int64_t nb = cols / 32;
+    std::vector<int8_t> q((size_t) rows * cols);
+    std::vector<uint16_t> s((size_t) rows * nb);
+    size_t r = 0;
+    for (const Part& p : ps) {
+        const size_t rb = p.t->row_bytes();
+        for (int64_t i = 0; i < p.nr; ++i, ++r) {
+            const uint8_t* row = p.t->data + (size_t) (p.r0 + i) * rb + (size_t) (p.c0 / 32) * 34;
+            for (int64_t b = 0; b < nb; ++b) {
+                std::memcpy(&s[r * nb + b], row + b * 34, 2);
+                std::memcpy(&q[r * cols + b * 32], row + b * 34 + 2, 32);
+            }
+        }
+    }
+    Mat16 m;
+    m.rows = (int) rows;
+    m.cols = (int) cols;
+    m.q = (int8_t*) dalloc(K, q.size());
+    m.s = (uint16_t*) dalloc(K, s.size() * 2);
+    CK(cudaMemcpy(m.q, q.data(), q.size(), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(m.s, s.data(), s.size() * 2, cudaMemcpyHostToDevice));
+    return m;
+}
+static Mat16 upmat(Card& K, const GTensor& t, int64_t r0, int64_t nr, int64_t c0, int64_t nc) { return upmat(K, {Part{&t, r0, nr, c0, nc}}); }
 static float* upf(Card& K, const float* h, size_t n) {
     float* d = (float*) dalloc(K, n * 4);
     CK(cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice));
@@ -434,19 +500,16 @@ static void load_card(Model& M, int c) {
         if (b.kind == K_GDP) {
             const GTensor &wq = g.t(bn(il, "attn_q.weight")), &wk = g.t(bn(il, "attn_k.weight")), &wv = g.t(bn(il, "attn_v.weight")),
                           &wz = g.t(bn(il, "attn_gate.weight")), &wb = g.t(bn(il, "ssm_beta.weight")), &wa = g.t(bn(il, "ssm_alpha.weight"));
-            std::vector<uint16_t> m;
-            m.reserve((size_t) GROWS_C * N);
-            auto add = [&](const GTensor& t, int64_t r0, int64_t nr) {
-                auto v = bf16_rows_cols(t, r0, nr, 0, N);
-                m.insert(m.end(), v.begin(), v.end());
-            };
+            std::vector<Part> m;
+            auto add = [&](const GTensor& t, int64_t r0, int64_t nr) { m.push_back(Part{&t, r0, nr, 0, N}); };
             add(wq, (int64_t) GHC * c * GK, GQ_C);                                        // q: heads [12c, 12c + 12)
             for (int s = 0; s < GR; ++s) add(wk, ((int64_t) s * GH + GHC * c) * GK, GHC * GK);   // k: [step][head][128]
             for (int s = 0; s < GR; ++s) add(wv, ((int64_t) s * GH + GHC * c) * GV, GHC * GV);   // v: [step][head][64]
             add(wz, (int64_t) GHC * c * GV, GZ_C);                                        // z
             for (int s = 0; s < GR; ++s) add(wb, (int64_t) s * GH + GHC * c, GHC);          // beta: [step][head]
             add(wa, (int64_t) GHC * c, GHC);                                              // alpha
-            b.gw = up16(K, m, GROWS_C, N);
+            b.gw = upmat(K, m);
+            if (b.gw.rows != GROWS_C) throw std::runtime_error("m5n: GDP rows");
             // conv weights in the same channel order: q, k, v of the full model's channels
             const GTensor& cw = g.t(bn(il, "ssm_conv1d.weight"));
             const float* cwd = (const float*) cw.data;
@@ -463,27 +526,24 @@ static void load_card(Model& M, int c) {
             b.dtb = upf(K, dt + GHC * c, GHC);
             b.A = upf(K, A + GHC * c, GHC);
             b.snorm = upf(K, sn + GZ_C * c, GZ_C);
-            b.gwo = up16(K, bf16_rows_cols(g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) GZ_C * c, GZ_C), N, GZ_C);
+            b.gwo = upmat(K, g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) GZ_C * c, GZ_C);
             b.conv_st = zeros(K, (size_t) GCH_C * 3);
             b.S = zeros(K, (size_t) GHC * GV * GK);
         } else {
-            std::vector<uint16_t> m;
-            auto add = [&](const GTensor& t, int64_t r0, int64_t nr) {
-                auto v = bf16_rows_cols(t, r0, nr, 0, N);
-                m.insert(m.end(), v.begin(), v.end());
-            };
+            std::vector<Part> m;
+            auto add = [&](const GTensor& t, int64_t r0, int64_t nr) { m.push_back(Part{&t, r0, nr, 0, N}); };
             add(g.t(bn(il, "attn_q.weight")), (int64_t) QHC * c * HD, QHC * HD);
             add(g.t(bn(il, "attn_k.weight")), 0, HD);
             add(g.t(bn(il, "attn_v.weight")), 0, HD);
             add(g.t(bn(il, "indexer.attn_k.weight")), 0, ID);
-            b.aw = up16(K, m, AROWS_C, N);
-            b.iqb = up16(K, bf16_rows_cols(g.t(bn(il, "indexer.attn_q_b.weight")), 0, IH * ID, 0, N), IH * ID, N);
+            b.aw = upmat(K, m);
+            b.iqb = upmat(K, g.t(bn(il, "indexer.attn_q_b.weight")), 0, IH * ID, 0, N);
             b.iproj = upf(K, g.t(bn(il, "indexer.proj.weight")));
             b.iqn_w = upf(K, g.t(bn(il, "indexer.q_norm.weight")));
             b.iqn_b = upf(K, g.t(bn(il, "indexer.q_norm.bias")));
             b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
             b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
-            b.awo = up16(K, bf16_rows_cols(g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD), N, QHC * HD);
+            b.awo = upmat(K, g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD);
             b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
             b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
             b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
@@ -495,8 +555,8 @@ static void load_card(Model& M, int c) {
             b.ffn_norm = upf(K, g.t(bn(il, "ffn_norm.weight")));
         }
         if (b.dense) {
-            b.fu = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_up.weight")), (int64_t) FDC * c, FDC, 0, N), FDC, N);
-            b.fd = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_down.weight")), 0, N, (int64_t) FDC * c, FDC), N, FDC);
+            b.fu = upmat(K, g.t(bn(il, "ffn_up.weight")), (int64_t) FDC * c, FDC, 0, N);
+            b.fd = upmat(K, g.t(bn(il, "ffn_down.weight")), 0, N, (int64_t) FDC * c, FDC);
         }
         if (b.moe) {
             b.hcm_r = upf(K, g.t(bn(il, "hc_moe_read.weight")));
@@ -519,15 +579,15 @@ static void load_card(Model& M, int c) {
             }
             b.rbias = upf(K, g.t(bn(il, "exp_probs_b.bias")));
             b.rnorm = upf(K, g.t(bn(il, "ffn_routed_norm.weight")));
-            b.ldown = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_latent_down.weight")), 0, LAT, 0, N), LAT, N);
-            b.lup = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_latent_up.weight")), 0, N, (int64_t) LATC * c, LATC), N, LATC);
-            b.su = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_up_shexp.weight")), (int64_t) FSC * c, FSC, 0, N), FSC, N);
-            b.sd = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_down_shexp.weight")), 0, N, (int64_t) FSC * c, FSC), N, FSC);
+            b.ldown = upmat(K, g.t(bn(il, "ffn_latent_down.weight")), 0, LAT, 0, N);
+            b.lup = upmat(K, g.t(bn(il, "ffn_latent_up.weight")), 0, N, (int64_t) LATC * c, LATC);
+            b.su = upmat(K, g.t(bn(il, "ffn_up_shexp.weight")), (int64_t) FSC * c, FSC, 0, N);
+            b.sd = upmat(K, g.t(bn(il, "ffn_down_shexp.weight")), 0, N, (int64_t) FSC * c, FSC);
         }
     }
     K.out_norm = upf(K, g.t("output_norm.weight"));
     K.head_r = upf(K, g.t("hc_head_read.weight"));
-    K.out = up16(K, bf16_rows_cols(g.t("output.weight"), (int64_t) VH * c, VH, 0, N), VH, N);
+    K.out = upmat(K, g.t("output.weight"), (int64_t) VH * c, VH, 0, N);
     // activations
     auto f = [&](size_t n) { return zeros(K, n); };
     K.streams = f(HCS * N); K.xa = f(N); K.xr = f(N); K.xf = f(N);
@@ -555,23 +615,20 @@ static void load_mtp(Model& M, int c) {
     const int il = M.mtp_il;
     b.kind = K_MQA, b.moe = true, b.dense = false, b.mi = M.nmoe;
     b.attn_norm = upf(K, g.t(bn(il, "attn_norm.weight")));
-    std::vector<uint16_t> m;
-    auto add = [&](const GTensor& t, int64_t r0, int64_t nr) {
-        auto v = bf16_rows_cols(t, r0, nr, 0, N);
-        m.insert(m.end(), v.begin(), v.end());
-    };
+    std::vector<Part> m;
+    auto add = [&](const GTensor& t, int64_t r0, int64_t nr) { m.push_back(Part{&t, r0, nr, 0, N}); };
     add(g.t(bn(il, "attn_q.weight")), (int64_t) QHC * c * HD, QHC * HD);
     add(g.t(bn(il, "attn_k.weight")), 0, HD);
     add(g.t(bn(il, "attn_v.weight")), 0, HD);
     add(g.t(bn(il, "indexer.attn_k.weight")), 0, ID);
-    b.aw = up16(K, m, AROWS_C, N);
-    b.iqb = up16(K, bf16_rows_cols(g.t(bn(il, "indexer.attn_q_b.weight")), 0, IH * ID, 0, N), IH * ID, N);
+    b.aw = upmat(K, m);
+    b.iqb = upmat(K, g.t(bn(il, "indexer.attn_q_b.weight")), 0, IH * ID, 0, N);
     b.iproj = upf(K, g.t(bn(il, "indexer.proj.weight")));
     b.iqn_w = upf(K, g.t(bn(il, "indexer.q_norm.weight")));
     b.iqn_b = upf(K, g.t(bn(il, "indexer.q_norm.bias")));
     b.ikn_w = upf(K, g.t(bn(il, "indexer.k_norm.weight")));
     b.ikn_b = upf(K, g.t(bn(il, "indexer.k_norm.bias")));
-    b.awo = up16(K, bf16_rows_cols(g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD), N, QHC * HD);
+    b.awo = upmat(K, g.t(bn(il, "attn_output.weight")), 0, N, (int64_t) QHC * HD * c, QHC * HD);
     b.K = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
     b.V = (__half*) dalloc(K, (size_t) M.ctx * HD * 2);
     b.Ki = (__half*) dalloc(K, (size_t) M.ctx * ID * 2);
@@ -593,14 +650,11 @@ static void load_mtp(Model& M, int c) {
     }
     b.rbias = upf(K, g.t(bn(il, "exp_probs_b.bias")));
     b.rnorm = upf(K, g.t(bn(il, "ffn_routed_norm.weight")));
-    b.ldown = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_latent_down.weight")), 0, LAT, 0, N), LAT, N);
-    b.lup = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_latent_up.weight")), 0, N, (int64_t) LATC * c, LATC), N, LATC);
-    b.su = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_up_shexp.weight")), (int64_t) FSC * c, FSC, 0, N), FSC, N);
-    b.sd = up16(K, bf16_rows_cols(g.t(bn(il, "ffn_down_shexp.weight")), 0, N, (int64_t) FSC * c, FSC), N, FSC);
-    {
-        const GTensor& t = g.t(bn(il, "nextn.eh_proj.weight"));
-        T.eh = up16(K, bf16_rows_cols(t, 0, N, 0, 2 * N), N, 2 * N);
-    }
+    b.ldown = upmat(K, g.t(bn(il, "ffn_latent_down.weight")), 0, LAT, 0, N);
+    b.lup = upmat(K, g.t(bn(il, "ffn_latent_up.weight")), 0, N, (int64_t) LATC * c, LATC);
+    b.su = upmat(K, g.t(bn(il, "ffn_up_shexp.weight")), (int64_t) FSC * c, FSC, 0, N);
+    b.sd = upmat(K, g.t(bn(il, "ffn_down_shexp.weight")), 0, N, (int64_t) FSC * c, FSC);
+    T.eh = upmat(K, g.t(bn(il, "nextn.eh_proj.weight")), 0, N, 0, 2 * N);
     T.enorm = upf(K, g.t(bn(il, "nextn.enorm.weight")));
     T.hnorm = upf(K, g.t(bn(il, "nextn.hnorm.weight")));
     T.shnorm = upf(K, g.t(bn(il, "nextn.shared_head_norm.weight")));
@@ -761,7 +815,20 @@ struct Engine {
     }
 
     void mv(Card& K, const Mat16& m, const float* x, float* y, int act = 0, int acc = 0) {
+        if (m.q) return mvq(K, m, x, y, act, acc, K.st);
         k_mv_bf16<<<(m.rows + 7) / 8, 256, m.cols * 4, K.st>>>(m.d, m.cols, m.rows, x, y, act, acc);
+    }
+    // 21 Dec: a Q8_0 matrix (every mat-vec path: one kernel, the Q8_0 order, so mv / mv2 / M5N_MV=old give the same bits). Rows a
+    // warp from bench/mb_q8.cu (125 W): 4 from mvq_mid rows (x read once for 4 rows), else 2; G 1 (M5N_MVQG=2: two chunks loaded ahead)
+    int mvq_mid = 1024, mvq_g = 1;
+    void mvq(Card& K, const Mat16& m, const float* x, float* y, int act, int acc, cudaStream_t s) {
+        if (m.rows >= mvq_mid) {
+            if (mvq_g == 2) k_mv3q<4, 2><<<(m.rows + 31) / 32, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
+            else k_mv3q<4, 1><<<(m.rows + 31) / 32, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
+        } else {
+            if (mvq_g == 2) k_mv3q<2, 2><<<(m.rows + 15) / 16, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
+            else k_mv3q<2, 1><<<(m.rows + 15) / 16, 256, 0, s>>>(m.q, m.s, m.cols, m.rows, x, y, act, acc);
+        }
     }
     // phase 2: RPW rows a warp (the same bits); rows >= mv_big: 4, >= mv_mid: 2, else 1 (M5N_MV=old: k_mv_bf16)
     int mv_big = 32768, mv_mid = 4096;
@@ -773,6 +840,7 @@ struct Engine {
         if (mv_old) return mv(K, m, x, y, act, acc);
         const size_t sh = (size_t) m.cols * 4;
         if (!s) s = K.st;
+        if (m.q) return mvq(K, m, x, y, act, acc, s);
         if (mv3) {   // x through L1, the loop unrolled 4 deep (the same bits)
             if (m.rows >= mv_big)
                 k_mv3<4, 4><<<(m.rows + 31) / 32, 256, 0, s>>>(m.d, m.cols, m.rows, x, y, act, acc);
@@ -1371,7 +1439,10 @@ struct Engine {
     void gemm(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, int ldy, float beta = 0.f) {
         Pf& P = K.pf;
         const size_t n = (size_t) W.rows * W.cols;
-        k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
+        if (W.q)   // 21 Dec: Q8_0 widened exactly (d * q)
+            k_q8_f32<<<(unsigned) std::min<size_t>((n / 4 + 255) / 256, 4096), 256, 0, K.st>>>(W.q, W.s, n, P.w32);
+        else
+            k_bf16_f32<<<(unsigned) std::min<size_t>((n + 255) / 256, 4096), 256, 0, K.st>>>(W.d, n, P.w32);
         const float one = 1.f;
         if (cublasSgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, W.rows, T, W.cols, &one, P.w32, W.cols, X, ldx, &beta, Y, ldy) != CUBLAS_STATUS_SUCCESS)
             throw std::runtime_error("m5n: cublasSgemm failed");
@@ -1870,8 +1941,7 @@ struct Engine {
             throw std::runtime_error("m5n: picture cell at " + std::to_string(pos) + " without its row");
         }
         if (tok < 0 || tok >= VOCAB) throw std::runtime_error("m5n: token " + std::to_string(tok) + " outside the vocabulary");
-        const uint16_t* r = M.emb + (size_t) tok * N;
-        for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
+        M.emb_f32(tok, d);
     }
     void set_chunk_emb(const int* toks, int p0, int T) {
         for (int t = 0; t < T; ++t) emb_row(toks[t], p0 + t, hembT + (size_t) t * N);
@@ -1891,6 +1961,19 @@ struct Engine {
     void mvT(Card& K, const Mat16& m, const float* x, int ldx, int T, float* y, int ldy, int act = 0, int acc = 0) {
         const int rpw = m.rows >= mv_big ? 4 : m.rows >= mv_mid ? 2 : 1;
         const int g = (m.rows + 8 * rpw - 1) / (8 * rpw);
+        if (m.q) {   // 21 Dec: Q8_0 rows (k_mvTq: each vector the token path's Q8_0 bits); 4 rows a warp for T <= 2 from mvq_mid rows, else 2
+            const int rq = m.rows >= mvq_mid && T <= 2 ? 4 : 2, gq = (m.rows + 8 * rq - 1) / (8 * rq);
+#define M5N_MVTQ(TT) do { if (rq == 4) k_mvTq<TT, 4><<<gq, 256, 0, K.st>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); \
+                          else k_mvTq<TT, 2><<<gq, 256, 0, K.st>>>(m.q, m.s, m.cols, m.rows, x, ldx, y, ldy, act, acc); } while (0)
+            switch (T) {
+                case 1: M5N_MVTQ(1); break;
+                case 2: M5N_MVTQ(2); break;
+                case 3: M5N_MVTQ(3); break;
+                default: M5N_MVTQ(4); break;
+            }
+#undef M5N_MVTQ
+            return;
+        }
         const bool sh = mvt_sh_max > 0;   // M5N_MVT_SH=0: the vectors through the read-only cache instead of shared memory
 #define M5N_MVT(TT, RR)                                                                                       \
     do {                                                                                                      \
@@ -2068,11 +2151,7 @@ struct Engine {
     }
     // both cards read toks[0 .. T) at positions p0 ..; next[t] = the greedy token after position p0 + t
     void run_window(const int* toks, int p0, int T, int* next) {
-        for (int t = 0; t < T; ++t) {
-            const uint16_t* r = M.emb + (size_t) toks[t] * N;
-            float* d = hembW + (size_t) t * N;
-            for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
-        }
+        for (int t = 0; t < T; ++t) M.emb_f32(toks[t], hembW + (size_t) t * N);
         g_pool.both([&](int c) { window(c, p0, T); });
         for (int t = 0; t < T; ++t) next[t] = amw[0][t][0] >= amw[1][t][0] ? f2i(amw[0][t][1]) : f2i(amw[1][t][1]);
     }
@@ -2160,11 +2239,7 @@ struct Engine {
     }
     // both cards: the head over etoks[0 .. T) at positions p0 .. with h = hrow[c] (stride ldh); the last row's draft token
     int run_mtp(const int* etoks, int p0, int T, const float* const* hrow, int ldh) {
-        for (int t = 0; t < T; ++t) {
-            const uint16_t* r = M.emb + (size_t) etoks[t] * N;
-            float* d = hembM + (size_t) t * N;
-            for (int i = 0; i < N; ++i) d[i] = bf2f_host(r[i]);
-        }
+        for (int t = 0; t < T; ++t) M.emb_f32(etoks[t], hembM + (size_t) t * N);
         g_pool.both([&](int c) { mtp_window(c, p0, T, hrow[c], ldh); });
         return amm[0][0] >= amm[1][0] ? f2i(amm[0][1]) : f2i(amm[1][1]);
     }
@@ -2283,6 +2358,7 @@ static void mtp_beside(const std::string& model) {
 static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, bool win = false) {
     const double t0 = now_s();
     M.ctx = ctx;
+    if (const char* v = env("M5N_Q8")) g_q8 = atoi(v) != 0;
     // #76: the re-upload has 40 blocks and no nextn_predict_layers; its MTP layer (blk.40.*) comes from mtp-*.gguf through
     // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
     const int nextn = M.g.has("nemochonk.nextn_predict_layers") ? (int) M.g.i("nemochonk.nextn_predict_layers") : 0;
@@ -2303,7 +2379,16 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     M.nmoe = (int) M.moe_blocks.size();
     const GTensor& te = M.g.t("token_embd.weight");
     M.emb = (const uint16_t*) te.data;
-    if (te.type != q4e::G_BF16) {   // #76: the re-upload's Q8_0 token table, rounded to BF16 rows in RAM once (1.6 GB)
+    if (te.type == q4e::G_Q8_0 && g_q8) {   // 21 Dec: the re-upload's Q8_0 token table as stored, copied to RAM (856 MB), widened exactly
+        if (te.ne[0] != N || te.row_bytes() != (size_t) N / 32 * 34) throw std::runtime_error("m5n: token_embd's Q8_0 rows");
+        static std::vector<uint8_t> emb_q8;
+        if (!env("M5N_EMB_RAM") || atoi(env("M5N_EMB_RAM")) != 0) {
+            emb_q8.assign(te.data, te.data + (size_t) VOCAB * te.row_bytes());
+            M.emb8 = emb_q8.data();
+        } else
+            M.emb8 = te.data;
+        M.emb = nullptr;
+    } else if (te.type != q4e::G_BF16) {   // #76 (M5N_Q8=0): the Q8_0 token table rounded to BF16 rows in RAM once (1.6 GB)
         static std::vector<uint16_t> emb_q8;
         emb_q8 = bf16_rows_cols(te, 0, VOCAB, 0, N);
         M.emb = emb_q8.data();
@@ -2314,9 +2399,9 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
         M.emb = emb_ram.data();
     }
     std::fprintf(stderr, "m5n: %d blocks, %d MoE, ctx %d, eps %g / %g, scale %.3f\n", M.nb, M.nmoe, ctx, M.eps_rms, M.eps_ln, M.wscale);
-    if (g_q8_rounded)
-        std::fprintf(stderr, "m5n: this upload keeps the dense weights in Q8_0: they are rounded to BF16 for the engine's kernels (the upload of "
-                             "18 Dec 00:30, revision 5b23cec, has them in BF16 as measured)\n");
+    if (te.type == q4e::G_Q8_0)
+        std::fprintf(stderr, g_q8 ? "m5n: this upload keeps the dense weights in Q8_0: used as stored (d * q, exact), ~half the bytes of BF16\n"
+                                  : "m5n: this upload keeps the dense weights in Q8_0: M5N_Q8=0 rounds them to BF16 (#76's first way)\n");
 
     // the exchange (mapped, portable)
     for (int c = 0; c < NC; ++c) {
@@ -2396,6 +2481,8 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_PF_DN")) E.pf_dn = atoi(v) == 6 ? 6 : 4;
     if (const char* v = env("M5N_DEC")) E.dec = atoi(v) ? 1 : 0;
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
+    if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
+    if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2680,6 +2767,8 @@ int main(int argc, char** argv) {
     }
     if (const char* v = env("M5N_DEC")) E.dec = atoi(v) ? 1 : 0;
     if (const char* v = env("M5N_MVU")) E.mv_unr = atoi(v);
+    if (const char* v = env("M5N_MVQG")) E.mvq_g = atoi(v);
+    if (const char* v = env("M5N_MVQ_MID")) E.mvq_mid = atoi(v);
     if (const char* v = env("M5N_MVB")) E.mv_blk = std::max(32, std::min(256, atoi(v)));
     if (const char* v = env("M5N_LM")) E.lm = std::max(1, std::min(64, atoi(v)));
     if (const char* v = env("M5N_LM_PF")) E.lm_pf = atoi(v);
@@ -2786,6 +2875,7 @@ int main(int argc, char** argv) {
                     else if (k == "dc") E.devcache = atoi(v.c_str());
                     else if (k == "gr") E.graphs = atoi(v.c_str());
                     else if (k == "mu") E.mv_unr = atoi(v.c_str());
+                    else if (k == "qg") E.mvq_g = atoi(v.c_str());
                     else if (k == "mb") E.mv_blk = std::max(32, std::min(256, atoi(v.c_str())));
                     else if (k == "po") g_pool.on = atoi(v.c_str()) != 0;
                     else if (k == "lm") E.lm = std::max(1, std::min(64, atoi(v.c_str())));

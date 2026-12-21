@@ -104,6 +104,19 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 90 tok/s on the current upload.** Writing one token reads every dense
+  matrix once (on a card ~2.4B weights a token, more than half of a token's time in BF16). ggml-org's current upload has them in
+  Q8_0, and `m5n` now keeps them so on the cards instead of rounding them to BF16 at load: int8 rows and f16 scales in two
+  arrays (2.34 instead of 4.24 GiB a card), a weight built from its byte in one exact `fmaf` (the byte in bits 8..15 of 2^23,
+  then fmaf(b, d / 256, -(2^15 + 128) d) = q·d before its single rounding), 16 columns a lane, 4 rows a warp. `bench/mb_q8.cu`
+  checks every dense shape bit for bit against a host emulation of that order and times it: the dense mat-vecs 1.5x faster.
+  At 125 W on the same file, Q8_0 kept against rounded to BF16: writing code 70-72 -> 90 tok/s, after 33,577 tokens 43.7 ->
+  60.2, reading ~700 either way; expert slots 46 -> 54 % (8k), 31 -> 39 % (256k), 19 -> 28 % (512k). Through the server the
+  needle documents read as before (223,936 tokens in 350 s, 459,080 in 12.9 min, both facts found) and written after at 65.6
+  and 48 tok/s (52 and 42.5 in BF16). KL against llama.cpp on the same file 0.0003-0.0023 (llama.cpp's CPU path rounds the
+  activations to 8 bits against Q8_0 weights; between the two uploads llama.cpp itself moves by as much, and `m5n` on the
+  Q8_0 upload is closer to llama.cpp on the BF16 one than llama.cpp on the Q8_0 one). The current upload is the recommended
+  file now; revision `5b23cec` runs the BF16 kernels as before (`M5N_Q8=0` rounds the Q8_0 weights to BF16 instead).
 - **21 Dec 2026 (noon):** 🌀 **Mistral 5 Nano loads ggml-org's re-upload too** (#76, reported by t-durand). On 18-19 Dec
   ggml-org replaced `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`: 53.4 GB instead of 59.9, the dense weights in Q8_0 instead of
   BF16, `hc_*_mix` and `indexer.proj` in BF16 instead of F32, and the MTP head (`blk.40`) in its own

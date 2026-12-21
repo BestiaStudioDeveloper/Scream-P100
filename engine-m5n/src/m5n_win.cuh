@@ -81,6 +81,58 @@ __global__ void __launch_bounds__(256) k_mvT(const uint16_t* __restrict__ W, int
             }
         }
 }
+// 21 Dec: k_mvT with Q8_0 rows (k_mv3q's weights d * q, exact, and its Q8_0 order for each vector, so the token path's bits for
+// every t; the vectors through the read-only cache). A chunk's 16 weights are built once and used for all T vectors.
+template <int T, int RPW>
+__global__ void __launch_bounds__(256) k_mvTq(const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows,
+                                              const float* __restrict__ x, int ldx, float* __restrict__ y, int ldy, int act, int acc) {
+    const int lane = threadIdx.x & 31, r0 = (blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5)) * RPW;
+    if (r0 >= nrows) return;
+    const int nc16 = ncols >> 4, nb = ncols >> 5;
+    const uint4* w = (const uint4*) (Q + (size_t) r0 * ncols);
+    const uint16_t* sc = S + (size_t) r0 * nb;
+    float s[RPW][T];
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) s[r][t] = 0.f;
+#pragma unroll 2
+    for (int c = lane; c < nc16; c += 32) {
+#pragma unroll
+        for (int r = 0; r < RPW; ++r) {
+            const bool in = r0 + r < nrows;
+            const uint4 q = in ? __ldg(w + (size_t) r * nc16 + c) : make_uint4(0x80808080u, 0x80808080u, 0x80808080u, 0x80808080u);
+            const float d = in ? h16f(sc + (size_t) r * nb + (c >> 1)) : 0.f;
+            const float e = d * 0.00390625f, f = d * -32896.f;
+            const uint32_t a[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const float w0 = q8w(a[i], 0, e, f), w1 = q8w(a[i], 1, e, f), w2 = q8w(a[i], 2, e, f), w3 = q8w(a[i], 3, e, f);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float4 xx = __ldg((const float4*) (x + (size_t) t * ldx) + 4 * c + i);
+                    float v = s[r][t];
+                    v = fmaf(w0, xx.x, v);
+                    v = fmaf(w1, xx.y, v);
+                    v = fmaf(w2, xx.z, v);
+                    v = fmaf(w3, xx.w, v);
+                    s[r][t] = v;
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPW; ++r)
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            float v = warp_sum(s[r][t]);
+            if (lane == 0 && r0 + r < nrows) {
+                if (act == 1) v = relu2c(v);
+                float* yy = y + (size_t) t * ldy + r0 + r;
+                *yy = acc ? *yy + v : v;
+            }
+        }
+}
 // the router's BF16 rows (k_mv_f32's order: a lane's chunks of 4) for T vectors
 template <int T>
 __global__ void __launch_bounds__(256) k_mv_bf16x4T(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,

@@ -42,8 +42,8 @@
   - up to 786,432 tokens of context in 64 GB of RAM (Muse Glimmer 1.5: 1,048,576 on the cards);
   - up to four chats at once on q4e, each answer bit for bit the one it gets alone;
   - `build.sh` / `setup.sh` / `run.sh` that set it all up. No NVLink: plain PCIe.
-- 🧪 **Other cards:** two Tesla M40 24 GB, Tesla P40 24 GB or Quadro P5000 16 GB run builds of their own, and a community port
-  runs the split engine on two Radeon MI25. [Other cards](#-other-cards-p40-p5000-m40)
+- 🧪 **Other cards:** two Tesla M40 24 GB, Tesla P40 24 GB, Quadro P5000 16 GB or Kepler Quadro K6000 12 GB run builds of
+  their own, and a community port runs the split engine on two Radeon MI25. [Other cards](#-other-cards-p40-p5000-m40)
 - 🧰 **Tools for your machine:** `tune/check.py` finds what limits it, `tune/tune.py` measures the exact switches on it, and
   `bench/bench.py` compares it with ours.
 
@@ -74,6 +74,7 @@ Each row ran the same kinds of test:
 | 🧪 **`q4e`**, `ARCH=sm_52` | Qwen4-35B-A3B · UD-Q4_K_XL on **2× Tesla M40 24 GB** | 89.7 | 173 / 178 | 787 | 512k | 30 GB | rounding ⁷ |
 | 🧪 **`q4e`**, `ARCH=sm_61`<br>a contributor's run (spamferkel) | Qwen4-35B-A3B · UD-Q4_K_XL on **2× Tesla P40 24 GB** | 117.9 | | 1,076 ⁸ | 384k | ~50 GiB | rounding ⁷ |
 | 🧪 **`q4e`**, `--p5000`<br>a contributor's run (mdh-technics) | Qwen4-35B-A3B · UD-Q4_K_XL on **2× Quadro P5000 16 GB** | 81 | | 696 | 768k | 64 GB | rounding ⁷ |
+| 🧪 **`q4e`**, `ARCH=sm_35`<br>a contributor's run (technomonkey58) | Qwen4-35B-A3B · **UD-Q3_K_XL** on **2× Quadro K6000 12 GB** | 55.8 | 76.2 / 78.9 | 134.6 | 40k | | rounding ⁷ |
 | 🧪 `strata-split-2`, branch [`m40-2x`](#two-tesla-m40-24-gb) | Flash-Next · IQ3_XXS on **2× Tesla M40 24 GB** | 45.7 | 62.9 / 66.7 | 420 | 256k | 32 GB | |
 | 🧪 **`strata-split-2`**, `--p5000`<br>a contributor's run (mdh-technics) | Flash-Next · IQ3_S on **2× Quadro P5000 16 GB** | 46.9 | 58.9 / 60.9 | 487 | 512k | 96 GB | rounding ⁵ |
 
@@ -400,12 +401,14 @@ We build and measure on the Tesla P100 (sm_60). These builds run the same engine
 | 2× Tesla M40 24 GB | `strata-split-2` (branch `m40-2x`) · Flash-Next IQ3_XXS, 256k | 45.7 | 62.9 / 66.7 | 420 | us, 20 Nov |
 | 2× **Tesla P40 24 GB** (sm_61) | `q4e` (the Titan Xp build) · Qwen4-35B-A3B UD-Q4_K_XL, 384k | 117.9 | | 1,076 (12k) | spamferkel |
 | 2× **Quadro P5000 16 GB** (sm_61) | `q4e --p5000` · Qwen4-35B-A3B UD-Q4_K_XL, 768k | 81 | | 696 | mdh-technics |
+| 2× **Quadro K6000 12 GB** (sm_35, Kepler) | `q4e`, `ARCH=sm_35` with CUDA 11.8 · Qwen4-35B-A3B UD-Q3_K_XL, 40k | 55.8 | 76.2 / 78.9 | 134.6 | technomonkey58 |
 | 2× Quadro P5000 16 GB | `strata-split-2 --p5000` · Flash-Next IQ3_S, 512k | 46.9 | 58.9 / 60.9 | 487 | mdh-technics |
 | 2× Quadro P5000 16 GB | `ink2 --p5000` · Inkling 2 Mini | 53.9 | 81.7 | 490 (53k) | mdh-technics |
 
-None of them gives the P100's bits: Maxwell has no f16 arithmetic and the Pascal GP104 / GP102 cards run it at 1/64 of f32, so
-these builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16 ones. Their answers
-are the P100's at rounding level. CUDA 12.x is required for all of them (13 dropped Maxwell and Pascal).
+None of them gives the P100's bits: Kepler and Maxwell have no f16 arithmetic and the Pascal GP104 / GP102 cards run it at
+1/64 of f32, so these builds compute the prompt's products (and the P5000's expert rows) in f32 where the P100 rounds f16
+ones. Their answers are the P100's at rounding level. CUDA 12.x is required for all of them (13 dropped Maxwell and Pascal),
+except the K6000's: CUDA 12 dropped Kepler, so it builds with 11.8.
 
 ### Two Tesla M40 24 GB
 
@@ -468,6 +471,25 @@ reading 38,862 tokens, with its f32 prompt path at the P100's answers at roundin
 
 Inkling 2 Mini's engine builds for them too (`bash engine-inkling2/build.sh --p5000`): the whole model in VRAM, 53.9 tok/s
 writing and 490 reading a 53k prompt on two cards ([docs/INKLING2-P5000.md](docs/INKLING2-P5000.md)).
+
+### Two Quadro K6000 12 GB (Kepler)
+
+> ⚠️ **A contributor's runs**: measured by technomonkey58 on two Quadro K6000 12 GB (Kepler GK110, sm_35), 128 GB of RAM.
+> We have no Kepler card: we check that the build compiles, not how it runs.
+
+CUDA 12 does not build for Kepler, so `ARCH=sm_35` builds q4e with CUDA 11.8 and g++ up to 11 (`toolchain.sh` takes 11.8 only
+for this build), on the R470 driver. It is the Titan Xp / M40 build (the prompt's products in f32) with f32 stand-ins for the
+half2 operations Kepler lacks. The model is UD-Q3_K_XL, and on 12 GB cards four profile values change: `--max-context 40960`,
+`Q4E_GRAPH_T=1`, `Q4E_PF_CHUNK=1024` and `Q4E_FOLD=0`.
+
+```bash
+CUDA=/usr/local/cuda-11.8 ARCH=sm_35 bash engine-q4e/build.sh
+bash setup.sh DATA --model qwen4_35b --quant q3_k_xl --no-pictures
+```
+
+**55.8 tok/s** fresh writing, **76.2 / 78.9** on the edits and **134.6 tok/s** reading a 38,844-token prompt, with ~10.5 GB of
+the 30.9 GB model in RAM. llama.cpp wrote 15.6 tok/s on the same cards. The setup, driver notes and all numbers are in
+[docs/KEPLER.md](docs/KEPLER.md) ([#75](https://github.com/Megla123/Scream-P100/pull/75)).
 
 ## 🦑 Inkling 2 Mini: an engine of its own
 
@@ -662,6 +684,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 21 Dec 2026 | 🤝 **q4e on Kepler**: technomonkey58's port runs Qwen4-35B-A3B UD-Q3_K_XL on two **Quadro K6000 12 GB** (sm_35, CUDA 11.8) at 55.8 tok/s writing and 76-79 on code edits; llama.cpp wrote 15.6 on the same cards. Its fault in the window base graph was our bug, on any card: with UD-Q3_K_XL the T-agnostic expert kernel read x with misaligned 16-byte loads. Fixed, the same bits as the exact-T kernels; the P100 builds never run that graph ([#75](https://github.com/Megla123/Scream-P100/pull/75), [docs/KEPLER.md](docs/KEPLER.md)) |
 | 21 Dec 2026 | 🌀 **Mistral 5 Nano** reads 3-8 % faster with the same logits: the last GEMM before each card-to-card exchange runs in two halves of 1,024 tokens, the first half's partial sums crossing over P2P while the second computes. Cold at 125 W: 4,198 tokens 670 -> 723 tok/s, 33,577 700 -> 718 ([more](engine-m5n/README.md#how-it-works)) |
 | 21 Dec 2026 | 🌀 **Mistral 5 Nano** samples on the cards: a sampled token's draw needs only the 64 highest logits, so each card sorts its half's highest (with the ids a request's bias or penalties move) and the host merges two short lists instead of searching all 262,144: the same tokens, sampled writing 6-14 % faster, as fast as greedy. Verify windows are 1.3x faster too (prompt-lookup drafts checked in the server, still off by default: they pay only on quoting) ([more](engine-m5n/README.md#how-it-works)) |
 | 21 Dec 2026 | 🌀 **Mistral 5 Nano** writes **90 tok/s** (70-72 before) on ggml-org's current upload: its Q8_0 dense weights now stay Q8_0 on the cards and are read as stored (each weight built from its byte in one exact `fmaf`), about half the bytes a token of the BF16 path, and 54 % of the experts fit in VRAM instead of 46 %. After a 33,577-token prompt 44 -> 60 tok/s, after a 223,936-token document 52 -> 65.6, after a 459,080-token one 42.5 -> 48; reading unchanged. The current upload is the recommended file now ([more](engine-m5n/README.md#how-it-works)) |

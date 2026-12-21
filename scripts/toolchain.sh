@@ -1,6 +1,7 @@
 # toolchain.sh: sourced by build.sh and setup.sh (which define say and die). pick_toolchain sets NVCC, CUDA_VER and
 # HOSTCXX from the environment (CUDA=<toolkit root>, HOSTCXX=<compiler>) and stops with a plain message when the toolkit is
-# not CUDA 12.x (CUDA 13 dropped sm_60) or the host compiler is newer than that toolkit accepts.
+# not CUDA 12.x (CUDA 13 dropped sm_60; 11.8 only for the ARCH=sm_35 Kepler build) or the host compiler is newer than that
+# toolkit accepts.
 pick_toolchain() {
   if [ -n "${CUDA:-}" ]; then
     NVCC=$CUDA/bin/nvcc

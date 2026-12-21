@@ -2,7 +2,8 @@
 
 The first Kepler port of Scream-P100. It runs the q4e engine — Qwen4-35B-A3B — on a pair of
 **Quadro K6000** (GK110, compute capability 3.5, 2012-era professional cards), plus whatever
-else shares that architecture (Tesla K40/K80, Quadro K5000/K6000).
+else shares that architecture: the Tesla K40 (GK110), and the K80 (GK210, sm_37), which should run the sm_35 build.
+The Quadro K5000 is GK104 (`sm_30`), which CUDA 11 no longer builds for.
 
 The port is **additive**: the sm_60/sm_61 (P100/P5000) and sm_52 (M40) paths are untouched.
 Four files, +48/−8 lines.
@@ -28,8 +29,9 @@ Four files, +48/−8 lines.
 - **CUDA 12's 3-argument `cudaGraphInstantiate(exec, graph, flags)` does not exist in 11.8**
   (the 5-argument form is what 11.8 has; `cudaGraphInstantiateWithFlags`, added in 11.4,
   takes the same flags). One version-guarded compat macro bridges the two.
-- **The base window graph carries a latent misaligned-access bug on sm_35.** More below —
-  this is the only real code fix in the port.
+- **The base window graph carried a latent misaligned-access bug.** It was not Kepler's: it
+  faults on any card, and a 12 GB Kepler profile was the first to launch that graph. More below —
+  the port's only real code fix works around it.
 - **compute-sanitizer does not support Kepler** ("Device not supported"). Runtime debugging
   on sm_35 goes through standalone bisection (`q4e --model … --prompts … --greedy N` with
   `Q4E_GRAPH=0` / `Q4E_GRAPH_T=n` / `Q4E_XCHG=host`), not the sanitizer.
@@ -57,16 +59,22 @@ Four files, +48/−8 lines.
 The base window graph is captured at `s_T=0`: its kernels are the *generic* variants that
 read the window size from device memory. Upstream never launches it — the default
 (`Q4E_GRAPH_T` unset → TS) builds a graph per window size, so the base graph is dead code
-in every upstream configuration. On sm_35 those generic kernels hit a misaligned access.
+in every upstream configuration. With UD-Q3_K_XL those generic kernels hit a misaligned access.
 A memory-constrained profile (`Q4E_GRAPH_T=1` on 2×12 GB) is the first configuration ever
 to launch the graph — and it faults on the first request. The fix above routes oversized
 windows to the parts-direct path; specialized graphs (T ≤ GRAPH_T) and the direct path
 both run clean on sm_35 (verified: standalone `--greedy` at 50.3 tok/s).
 
-The root cause inside the generic kernels was not isolated further — memcheck doesn't
-support Kepler, so there is no kernel-level report to work from. The workaround is
-behavior-preserving (the parts-direct path is the engine's own no-graph fallback), and it
-is harmless on every architecture.
+The root cause was found in review, on a GTX 1660 Super (`sm_75`), where the same kernel stops
+with "misaligned address" too. The generic expert kernel `k_w_moe_gu` stages x with one pad
+float after every 64 values (`stage_padded`: chunk c at 65·c), and `dotq2` hands an IQ3_S or
+IQ4_XS quarter to `iq_dot64` at `xc + 65 * q`, where `iq_qdot` read x with 16-byte `float4`
+loads. UD-Q3_K_XL's gate|up experts are IQ3_S / IQ4_XS, so the base graph faulted with that
+model on every card. The exact-T kernels stage x 68 floats apart in an `__align__(16)` array
+(`stage68`), and the MTP layer's experts are K-quants, so neither ever hit it. Since the merge,
+`iq_qdot` reads x there with four plain loads (`iq_x4`), and the generic kernel gives the same
+bits as `k_w_moe_gu3` for IQ3_S and IQ4_XS. The parts-direct path above stays: it is the
+engine's own no-graph fallback, and it gives the same bits on every architecture.
 
 ## Running on 2×12 GB (the profile values that fit)
 
@@ -93,13 +101,16 @@ max-context × layers — identical layout at 700 and 1000). To free VRAM, lower
 One-shot `bench/bench.py` run right after load (the expert cache adapts to traffic; this
 protocol matters), P2P + MTP drafting + prompt-lookup on:
 
-| test | K6000 pair (this port) | P100 pair (repo reference) |
+| test | K6000 pair (this port, UD-Q3_K_XL) | P100 pair (q4e, UD-Q4_K_XL) |
 |---|---|---|
-| fresh (generation, 12 prompts × 300) | **55.8 tok/s** | 151.5 |
-| edit py (1205-token generations) | **76.2 tok/s** | 272.0 |
-| edit md (1226-token generations) | **78.9 tok/s** | 281.2 |
-| long read (38,844-token cold read) | **134.6 tok/s** | 1718.4 |
-| long write (200 tokens after the read) | **50.8 tok/s** | 133 |
+| fresh (generation, 12 prompts × 300) | **55.8 tok/s** | 152.7 |
+| edit py (1205-token generations) | **76.2 tok/s** | 291.2 |
+| edit md (1226-token generations) | **78.9 tok/s** | 303.0 |
+| long read (38,844-token cold read) | **134.6 tok/s** | 1,731 |
+| long write (200 tokens after the read) | **50.8 tok/s** | 127.3 |
+
+The P100 column is `bench.py`'s reference for q4e (`--ours qwen4_35b_q4e`: UD-Q4_K_XL, 125 W a card,
+7 Dec 2026, a 36,406-token long read). The K6000 pair runs the smaller UD-Q3_K_XL.
 
 - Draft acceptance on the edit test: **~97%** (1098 of 1131 draft tokens) — MTP + lookup
   speculation working as designed.
@@ -145,5 +156,6 @@ Two environment gotchas on this hardware, learned the hard way:
   cap (400). It needs a larger context window than 2×12 GB comfortably fits; everything
   else in the suite passes.
 - `FOLD=0` costs a little generation speed versus the fold-enabled numbers.
-- Tesla K40/K80 (same GK110/sm_35) should work identically — untested on this port.
+- The Tesla K40 (GK110, sm_35) should work identically, and the K80 (GK210, sm_37) should run
+  the sm_35 build — both untested on this port.
   (theIvanR's llama.cpp legacy work field-tested K40c at ~35→55 tok/s with CUDA graphs.)

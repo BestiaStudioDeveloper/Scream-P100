@@ -653,7 +653,8 @@ the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN`
 - **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
   `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
   keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
-  that size; the reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
+  that size (larger windows run their parts directly since [#75](https://github.com/Megla123/Scream-P100/pull/75)); the
+  reader's K/V staging in segments of 16,384 positions (32 MiB instead of 128; `-DQ4E_QSA_SEG` through
   `Q4E_NVFLAGS`); the two-tier K/V threshold follows `Q4E_PF_CHUNK`; `Q4E_NO_MTP_LAYER=1` loads no MTP layer.
 - **The prompt read in f32.** GP102 runs FP16 arithmetic at 1/64 of the f32 rate, and the f16 product read prompts at
   40 tokens/s. `k_gemm32` is the same tiled product with the weights decoded to f32 and FFMA, its shared memory in two planes of

@@ -104,6 +104,17 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (late night):** 🤝 **q4e on Kepler** (technomonkey58, [#75](https://github.com/Megla123/Scream-P100/pull/75)):
+  `ARCH=sm_35` builds q4e with CUDA 11.8 and g++ up to 11 for two Quadro K6000 12 GB: the Titan Xp build's f32 prompt path,
+  f32 stand-ins for `__hadd2` / `__hmul2` / `__hsub2` below sm_37, and 11.x's `cudaGraphInstantiate`. Qwen4-35B-A3B
+  UD-Q3_K_XL at 40k: 55.8 tok/s writing, 76.2 / 78.9 on the edits, 134.6 reading 38,844 tokens; llama.cpp wrote 15.6 on the
+  same cards. With `Q4E_GRAPH_T=1` for the 12 GB cards, a window's T-agnostic base graph ran for the first time and faulted.
+  The port runs windows above `Q4E_GRAPH_T` part by part with `s_T = T` (the exact-T kernels, the same bits). The fault was
+  ours, on any card: the generic expert kernel `k_w_moe_gu` keeps x 65 floats a 64-value chunk, and `iq_qdot` read IQ3_S /
+  IQ4_XS quarters there with 16-byte loads. It now reads those four floats one by one (`iq_x4`); on a GTX 1660 Super the
+  generic kernel gives the same bits as `k_w_moe_gu3` for both types, in windows of 1 and 5 tokens. Built kernel by kernel
+  against main for sm_60, sm_61, `--p5000` and sm_52, the port changes no arithmetic: a few kernels only take a multiply's
+  operands in another order. Details in [KEPLER.md](KEPLER.md).
 - **21 Dec 2026 (night):** 🌀 **Mistral 5 Nano reads 3-8 % faster, the same logits.** A read's timeline (33,577 tokens, a card)
   showed the compute stream busy 45.7 of 48 s, 4.5 s of it the P2P copies of each block's partial sums (25 MB a chunk, two or
   three times a block). The last GEMM before an exchange now runs in two halves of 1,024 tokens, the first half crossing while

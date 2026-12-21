@@ -50,6 +50,9 @@ mkdir -p "$B"
 TITAN=()
 if [ "$ARCH" = sm_61 ] && [ "$P5000" = 0 ]; then TITAN=(-DQ4E_TITAN); fi
 if [ "$ARCH" = sm_52 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
+# ARCH=sm_35: Quadro K6000 (Kepler): the same f32 prompt path as sm_52 (Q4E_TITAN);
+# CUDA 11.8 emulates no f16 arithmetic on sm_35, so src/q4e_sm52.cuh supplies all four ops.
+if [ "$ARCH" = sm_35 ]; then TITAN=(-DQ4E_TITAN -Wno-deprecated-gpu-targets); fi
 NV=("$NVCC" -O3 -std=c++17 -arch=$ARCH -DQ4E_ARCH=$QARCH -ccbin "$HOSTCXX" -diag-suppress 177 "${TITAN[@]}" ${Q4E_NVFLAGS:-})
 if [ "$F16" = 1 ]; then NV+=(-DQ4E_F16=1); say "the P100's f16 prompt path (comparison only)"; fi
 # the host files beside the long CUDA compile

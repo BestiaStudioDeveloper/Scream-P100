@@ -15,6 +15,13 @@
 #include <cuda_fp16.h>
 #include "q4e_sm52.cuh"   // __hfma2 on Maxwell (sm_52 builds only)
 #include <cuda_runtime.h>
+
+// Kepler port (CUDA 11.8): the 3-argument cudaGraphInstantiate(exec, graph, flags) arrived in
+// CUDA 12; 11.8 exposes the same flags argument through cudaGraphInstantiateWithFlags (11.4+).
+// Map the newer spelling onto it so the graph call sites below compile unchanged on both toolkits.
+#if CUDART_VERSION < 12000
+#define cudaGraphInstantiate(e, g, f) cudaGraphInstantiateWithFlags(e, g, f)
+#endif
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -4054,22 +4061,25 @@ struct Engine {
         }
         const auto wt1 = std::chrono::steady_clock::now();
         const bool lg = pos0 + T - 1 >= QSA_LONG;   // a token of the window attends to QSA's selection
+        bool launched = false;   // sm_35 port: the base graph's generic (s_T=0) kernels fault on Kepler, so a TITAN
         for (auto& kc : k)   // the graphs back to back, after both cards' copies
             if (kc.wexec) {
                 CK(cudaSetDevice(kc.dev));
 #ifdef Q4E_TITAN
-                CK(cudaGraphLaunch(lg ? (T <= titan_graph_t() ? kc.wexecL_t[T] : kc.wexecL) : (T <= titan_graph_t() ? kc.wexec_t[T] : kc.wexec), kc.st));
+                if (T > titan_graph_t()) continue;   // build: run the parts below instead of the base graph
+                CK(cudaGraphLaunch(lg ? kc.wexecL_t[T] : kc.wexec_t[T], kc.st));
 #else
                 CK(cudaGraphLaunch(lg ? (T <= TS ? kc.wexecL_t[T] : kc.wexecL) : (T <= TS ? kc.wexec_t[T] : kc.wexec), kc.st));
 #endif
+                launched = true;
             }
 #ifdef Q4E_TITAN
-        s_T = T <= titan_graph_t() ? T : 0;
+        s_T = T;   // the direct path runs the specialized kernels for every window (with_T covers 1..16)
 #else
         s_T = T <= TS ? T : 0;
 #endif
         s_long = lg;
-        if (!k[0].wexec)   // Q4E_PROF: the parts in turn, timed
+        if (!launched)   // Q4E_PROF / Q4E_GRAPH=0 / a window above Q4E_GRAPH_T: the parts in turn, timed
             for (int p = 0; p < NPART; ++p)
                 for (auto& kc : k) {
                     CK(cudaSetDevice(kc.dev));

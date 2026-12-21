@@ -301,14 +301,84 @@ struct Model {
     explicit Model(const std::string& p) : g(p) {}
 };
 
-// host staging: rows [r0, r0 + nr) and columns [c0, c0 + nc) of a BF16 matrix (ne0 = columns)
+// #74 / #76: ggml-org's re-upload of the model (18-19 Dec, 53.4 GB) keeps the dense weights in Q8_0 instead of BF16 and a few
+// small F32 matrices (hc_*_mix, indexer.proj) in BF16; the MTP layer moved to its own mtp-*.gguf. The engine's kernels stay BF16 /
+// F32: Q8_0 is decoded at load (d * q, exact in f32) and rounded to the nearest BF16 (ties to even) where a BF16 matrix is staged,
+// kept exact where an F32 one is. The upload of 18 Dec 00:30 (revision 5b23cec, 59.9 GB) has the BF16 weights the numbers were
+// measured on.
+static float h2f_host(uint16_t h) {
+    const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) u = s;
+        else {   // subnormal: m * 2^-24
+            float f = (float) m * 5.9604644775390625e-8f;
+            std::memcpy(&u, &f, 4);
+            u |= s;
+        }
+    } else if (e == 31) u = s | 0x7f800000u | (m << 13);
+    else u = s | ((e + 112) << 23) | (m << 13);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+}
+static uint16_t f2bf_rne(float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40);   // NaN stays NaN
+    return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+static bool g_q8_rounded = false;   // some Q8_0 weights were rounded to BF16 (said once at load)
+// one element of a Q8_0 row (blocks of 32: an f16 scale, 32 int8)
+static inline float q8_0_at(const uint8_t* row, int64_t j) {
+    const uint8_t* blk = row + (j >> 5) * 34;
+    uint16_t d;
+    std::memcpy(&d, blk, 2);
+    return h2f_host(d) * (float) (int8_t) blk[2 + (j & 31)];
+}
+// host staging: rows [r0, r0 + nr) and columns [c0, c0 + nc) of a BF16 matrix (ne0 = columns); Q8_0 rounded to BF16
 static std::vector<uint16_t> bf16_rows_cols(const GTensor& t, int64_t r0, int64_t nr, int64_t c0, int64_t nc) {
-    if (t.type != q4e::G_BF16) throw std::runtime_error(t.name + " is not BF16");
     const int64_t cols = t.ne[0];
     std::vector<uint16_t> out((size_t) nr * nc);
-    const uint16_t* src = (const uint16_t*) t.data;
-    for (int64_t r = 0; r < nr; ++r) std::memcpy(out.data() + r * nc, src + (r0 + r) * cols + c0, nc * 2);
+    if (t.type == q4e::G_BF16) {
+        const uint16_t* src = (const uint16_t*) t.data;
+        for (int64_t r = 0; r < nr; ++r) std::memcpy(out.data() + r * nc, src + (r0 + r) * cols + c0, nc * 2);
+    } else if (t.type == q4e::G_Q8_0) {
+        if (cols % 32) throw std::runtime_error(t.name + ": a Q8_0 row of " + std::to_string(cols) + " values");
+        const size_t rb = t.row_bytes();
+        for (int64_t r = 0; r < nr; ++r) {
+            const uint8_t* row = t.data + (size_t) (r0 + r) * rb;
+            for (int64_t j = 0; j < nc; ++j) out[(size_t) r * nc + j] = f2bf_rne(q8_0_at(row, c0 + j));
+        }
+        g_q8_rounded = true;
+    } else
+        throw std::runtime_error(t.name + " is neither BF16 nor Q8_0");
     return out;
+}
+// a whole tensor in F32: F32 as is, BF16 / F16 / Q8_0 exactly
+static std::vector<float> f32_of(const GTensor& t) {
+    size_t n = 1;
+    for (int i = 0; i < 4; ++i) n *= (size_t) t.ne[i];
+    std::vector<float> v(n);
+    if (t.type == q4e::G_F32) std::memcpy(v.data(), t.data, n * 4);
+    else if (t.type == q4e::G_BF16) {
+        const uint16_t* s = (const uint16_t*) t.data;
+        for (size_t i = 0; i < n; ++i) {
+            const uint32_t u = (uint32_t) s[i] << 16;
+            std::memcpy(&v[i], &u, 4);
+        }
+    } else if (t.type == q4e::G_F16) {
+        const uint16_t* s = (const uint16_t*) t.data;
+        for (size_t i = 0; i < n; ++i) v[i] = h2f_host(s[i]);
+    } else if (t.type == q4e::G_Q8_0) {
+        const int64_t cols = t.ne[0];
+        if (cols % 32) throw std::runtime_error(t.name + ": a Q8_0 row of " + std::to_string(cols) + " values");
+        const size_t rb = t.row_bytes(), rows = n / (size_t) cols;
+        for (size_t r = 0; r < rows; ++r)
+            for (int64_t j = 0; j < cols; ++j) v[r * cols + j] = q8_0_at(t.data + r * rb, j);
+    } else
+        throw std::runtime_error(t.name + " is not F32, BF16, F16 or Q8_0");
+    return v;
 }
 static void* dalloc(Card& K, size_t n) {
     void* p = nullptr;
@@ -330,10 +400,11 @@ static float* upf(Card& K, const float* h, size_t n) {
     return d;
 }
 static float* upf(Card& K, const GTensor& t) {
-    if (t.type != q4e::G_F32) throw std::runtime_error(t.name + " is not F32");
     size_t n = 1;
     for (int i = 0; i < 4; ++i) n *= (size_t) t.ne[i];
-    return upf(K, (const float*) t.data, n);
+    if (t.type == q4e::G_F32) return upf(K, (const float*) t.data, n);
+    const std::vector<float> v = f32_of(t);   // the re-upload's BF16 hc_*_mix / indexer.proj: the same values in F32
+    return upf(K, v.data(), n);
 }
 static float* zeros(Card& K, size_t n) {
     float* d = (float*) dalloc(K, n * 4);
@@ -432,7 +503,8 @@ static void load_card(Model& M, int c) {
             b.pre_norm = upf(K, g.t(bn(il, "ffn_pre_exp_norm.weight")));
             {
                 const GTensor& rt = g.t(bn(il, "ffn_gate_inp.weight"));
-                const uint32_t* rv = (const uint32_t*) rt.data;
+                const std::vector<float> rf = f32_of(rt);   // F32 in both uploads (any other type widened exactly)
+                const uint32_t* rv = (const uint32_t*) rf.data();
                 const size_t rn = (size_t) rt.ne[0] * rt.ne[1];
                 bool exact = !env("M5N_ROUTER_F32");
                 for (size_t i = 0; exact && i < rn; ++i) exact = (rv[i] & 0xffffu) == 0;
@@ -441,7 +513,7 @@ static void load_card(Model& M, int c) {
                     for (size_t i = 0; i < rn; ++i) r16[i] = (uint16_t) (rv[i] >> 16);
                     b.router16 = up16(K, r16, (int) rt.ne[1], (int) rt.ne[0]);
                 } else
-                    b.router = upf(K, rt);
+                    b.router = upf(K, rf.data(), rn);
                 if (c == 0 && il == M.moe_blocks[0])
                     std::fprintf(stderr, "m5n: the router %s\n", exact ? "as BF16 (every value is a BF16)" : "in F32");
             }
@@ -507,7 +579,8 @@ static void load_mtp(Model& M, int c) {
     b.pre_norm = upf(K, g.t(bn(il, "ffn_pre_exp_norm.weight")));
     {
         const GTensor& rt = g.t(bn(il, "ffn_gate_inp.weight"));
-        const uint32_t* rv = (const uint32_t*) rt.data;
+        const std::vector<float> rf = f32_of(rt);   // F32 in both uploads (any other type widened exactly)
+        const uint32_t* rv = (const uint32_t*) rf.data();
         const size_t rn = (size_t) rt.ne[0] * rt.ne[1];
         bool exact = !env("M5N_ROUTER_F32");
         for (size_t i = 0; exact && i < rn; ++i) exact = (rv[i] & 0xffffu) == 0;
@@ -516,7 +589,7 @@ static void load_mtp(Model& M, int c) {
             for (size_t i = 0; i < rn; ++i) r16[i] = (uint16_t) (rv[i] >> 16);
             b.router16 = up16(K, r16, (int) rt.ne[1], (int) rt.ne[0]);
         } else
-            b.router = upf(K, rt);
+            b.router = upf(K, rf.data(), rn);
     }
     b.rbias = upf(K, g.t(bn(il, "exp_probs_b.bias")));
     b.rnorm = upf(K, g.t(bn(il, "ffn_routed_norm.weight")));
@@ -2193,13 +2266,31 @@ static void alloc_pf(Model& M, int c, int TC) {
     if (c == 0)
         std::fprintf(stderr, "m5n: chunks of %d tokens: %.0f MiB a card (staging %d halves a group)\n", TC, (K.vram - before) / 1048576.0, P.nstg);
 }
+// #76: ggml-org's mtp-<model file name> beside the model is its MTP layer since the re-upload of 18-19 Dec; read through
+// gguf_min's Q4E_EXTRA_GGUF (only the tensors the model lacks, so the 5b23cec upload with its own blk.40 takes nothing from it)
+static void mtp_beside(const std::string& model) {
+    if (std::getenv("Q4E_EXTRA_GGUF")) return;
+    const size_t sl = model.rfind('/');
+    const std::string dir = sl == std::string::npos ? "" : model.substr(0, sl + 1), base = sl == std::string::npos ? model : model.substr(sl + 1);
+    const std::string mtp = dir + "mtp-" + base;
+    if (access(mtp.c_str(), R_OK) == 0) {
+        setenv("Q4E_EXTRA_GGUF", mtp.c_str(), 1);
+        std::fprintf(stderr, "m5n: the MTP layer from %s when the model lacks one\n", mtp.c_str());
+    }
+}
 // the model on both cards: weights, the experts' halves in page-locked RAM, the exchange, the VRAM slots (all free VRAM but
 // 900 MiB, the snapshots' room and `slots` when > 0 aside)
 static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, bool win = false) {
     const double t0 = now_s();
     M.ctx = ctx;
-    M.nb = (int) M.g.i("nemochonk.block_count") - (int) M.g.i("nemochonk.nextn_predict_layers");
-    if (M.g.i("nemochonk.nextn_predict_layers") >= 1 && !(env("M5N_MTP") && std::string(env("M5N_MTP")) == "0")) M.mtp_il = M.nb;
+    // #76: the re-upload has 40 blocks and no nextn_predict_layers; its MTP layer (blk.40.*) comes from mtp-*.gguf through
+    // Q4E_EXTRA_GGUF (set beside the model by main() when the file is there)
+    const int nextn = M.g.has("nemochonk.nextn_predict_layers") ? (int) M.g.i("nemochonk.nextn_predict_layers") : 0;
+    M.nb = (int) M.g.i("nemochonk.block_count") - nextn;
+    const bool mtp_off = env("M5N_MTP") && std::string(env("M5N_MTP")) == "0";
+    if (!mtp_off && (nextn >= 1 || M.g.find(bn(M.nb, "nextn.eh_proj.weight")))) M.mtp_il = M.nb;
+    if (!mtp_off && M.mtp_il < 0)
+        std::fprintf(stderr, "m5n: no MTP layer (put ggml-org's mtp-*.gguf beside the model, or set Q4E_EXTRA_GGUF): writing without MTP\n");
     M.eps_rms = (float) M.g.f("nemochonk.attention.layer_norm_rms_epsilon");
     M.eps_ln = (float) M.g.f("nemochonk.attention.layer_norm_epsilon");
     M.wscale = (float) M.g.f("nemochonk.expert_weights_scale");
@@ -2210,14 +2301,22 @@ static void load_model(Model& M, int ctx, int slots, int nsnap, int chunk = 0, b
     for (int il = 0; il < M.nb; ++il)
         if (efl[il] > 0) M.moe_blocks.push_back(il);
     M.nmoe = (int) M.moe_blocks.size();
-    M.emb = (const uint16_t*) M.g.t("token_embd.weight").data;
-    if (!env("M5N_EMB_RAM") || atoi(env("M5N_EMB_RAM")) != 0) {   // 20 Dec evening: the token table (1.6 GB) copied out of the mapping once, so a
+    const GTensor& te = M.g.t("token_embd.weight");
+    M.emb = (const uint16_t*) te.data;
+    if (te.type != q4e::G_BF16) {   // #76: the re-upload's Q8_0 token table, rounded to BF16 rows in RAM once (1.6 GB)
+        static std::vector<uint16_t> emb_q8;
+        emb_q8 = bf16_rows_cols(te, 0, VOCAB, 0, N);
+        M.emb = emb_q8.data();
+    } else if (!env("M5N_EMB_RAM") || atoi(env("M5N_EMB_RAM")) != 0) {   // 20 Dec evening: the token table (1.6 GB) copied out of the mapping once, so a
         // new token's row is no page fault on the model file between two tokens (the cards waited ~0.7 ms a token); M5N_EMB_RAM=0: the mapping
         static std::vector<uint16_t> emb_ram;
         emb_ram.assign(M.emb, M.emb + (size_t) VOCAB * N);
         M.emb = emb_ram.data();
     }
     std::fprintf(stderr, "m5n: %d blocks, %d MoE, ctx %d, eps %g / %g, scale %.3f\n", M.nb, M.nmoe, ctx, M.eps_rms, M.eps_ln, M.wscale);
+    if (g_q8_rounded)
+        std::fprintf(stderr, "m5n: this upload keeps the dense weights in Q8_0: they are rounded to BF16 for the engine's kernels (the upload of "
+                             "18 Dec 00:30, revision 5b23cec, has them in BF16 as measured)\n");
 
     // the exchange (mapped, portable)
     for (int c = 0; c < NC; ++c) {
@@ -2520,6 +2619,7 @@ static int serve_main(int argc, char** argv) {
     ReadPower::get().at_start();   // a limit left raised by an engine killed mid-read goes back
     const int nsnap = env("M5N_SNAPS") ? std::max(0, atoi(env("M5N_SNAPS"))) : 12;
     const int chunk = env("M5N_CHUNK") ? std::max(0, atoi(env("M5N_CHUNK"))) : 1024;   // 0: the prompt one token at a time
+    mtp_beside(a.model);
     Model* M = new Model(a.model);
     load_model(*M, a.max_ctx, -1, nsnap, chunk);
     Engine* E = new Engine(*M);
@@ -2568,6 +2668,7 @@ int main(int argc, char** argv) {
     const int mtpk = env("M5N_MTP_K") ? std::min(TWMAX - 1, std::max(0, atoi(env("M5N_MTP_K")))) : 0;   // MTP drafts a window (phase 4)
     if (mtpk > 0) wT = mtpk + 1;
     int drafts[TWMAX] = {};
+    mtp_beside(model);
     Model M(model);
     load_model(M, ctx, slots, 0, chunk, wT > 1);
     std::vector<std::thread> th;

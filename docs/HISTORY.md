@@ -104,6 +104,25 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **21 Dec 2026 (noon):** 🌀 **Mistral 5 Nano loads ggml-org's re-upload too** (#76, reported by t-durand). On 18-19 Dec
+  ggml-org replaced `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`: 53.4 GB instead of 59.9, the dense weights in Q8_0 instead of
+  BF16, `hc_*_mix` and `indexer.proj` in BF16 instead of F32, and the MTP head (`blk.40`) in its own
+  `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf`; the experts are the same bytes. `m5n` stopped at the missing
+  `nextn_predict_layers`.
+  - **What changed.** `nextn_predict_layers` may be missing; an `mtp-` file beside the model is read for the tensors the model
+    lacks (gguf_min's `Q4E_EXTRA_GGUF`, as for Qwen4's MTP file). Q8_0 is decoded at load (`d * q`, exact in F32) and rounded to
+    BF16 (ties to even) where the kernels take BF16, the token table included; F32 tensors (norms, the BF16 `hc_*_mix`) are
+    widened exactly. The kernels are unchanged.
+  - **Checked.**
+    - The decode: against an independent one on three of the re-upload's tensors, every value the same, and every f16 bit pattern.
+    - The 5b23cec file: production `m5n` and the changed one, the same logits and tokens bit for bit.
+    - The re-upload's form, built from its own header, dense tensors and MTP file plus the identical experts:
+      - the same 64 tokens written;
+      - KL 0.0005 median (0.005 at most);
+      - 63.7 tok/s writing;
+      - the server answered right at 62-69 tok/s.
+  - **Recommended:** revision `5b23cec` (BF16, what the numbers were measured on); the download line is in
+    [engine-m5n/README.md](../engine-m5n/README.md#requirements).
 - **21 Dec 2026 (late morning):** 🌀 **Mistral 5 Nano writes deep in the context up to 2x faster.** A written token's attention
   scored every earlier position and took its softmax over all of them three times in 8 blocks (~2.9 ms a layer at 460k), although
   only the indexer's 2,048 are used. Now the indexer's flags become a list, only the listed keys are scored, each head's weights

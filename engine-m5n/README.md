@@ -77,9 +77,24 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 
 - Two Tesla P100 16 GB, CUDA 12 (nvcc + cuBLAS), g++-13 (or `CXX=...`), about **52 GB of free RAM** for the pinned experts
   (2 × 24.8 GB with the MTP head's) besides the model file's page cache. Our machine has 99 GiB.
-- The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (59.9 GB; MXFP4 experts, BF16 dense) from
-  `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on Hugging Face, under the Mistral 5 Ecosystem Open-Weight License. For
-  pictures also `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (1.83 GB, the same repository).
+- The model: ggml-org's `NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` from `ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF` on
+  Hugging Face, under the Mistral 5 Ecosystem Open-Weight License. For pictures also
+  `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` (1.83 GB, the same repository). Which upload:
+  - **Revision `5b23cec`** (18 Dec, 59.9 GB: MXFP4 experts, BF16 dense weights, the MTP head inside) is the file every number
+    here was measured on, and the one we recommend. Hugging Face keeps it:
+
+    ```bash
+    hf download ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf \
+        --revision 5b23cecc099385045e5a93341377e3996b42a536 --local-dir /data
+    ```
+
+  - **The current upload** (since 18-19 Dec, 53.4 GB) keeps the dense weights in **Q8_0** and has the MTP head in its own
+    `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` (3.5 GB). The experts are the same bytes. `m5n` loads it too (#76): the Q8_0
+    weights are decoded at load and rounded to BF16 for the same kernels, so the speed is the same, but the dense weights are no
+    longer the model's own BF16 values: Q8_0 is 0.5-0.6 % RMS off them. On our check (21 Dec) the 64 tokens written were the
+    same as with `5b23cec`, the prompt's logits KL 0.0005 median (0.005 at most, the same top token at all 16 positions), and
+    the server answered as before at 62-69 tok/s. Put the `mtp-` file beside the model to have the MTP head (the server
+    runs without it anyway).
 - For the server and the checks: a llama.cpp that knows NemoChonk (`b8cf501a3` or newer) built as a library, and Python 3 with
   llama.cpp's `gguf-py`, `jinja2` and `numpy`.
 

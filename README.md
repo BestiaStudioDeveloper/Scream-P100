@@ -661,6 +661,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
+| 21 Dec 2026 | 🌀 **Mistral 5 Nano** loads ggml-org's re-upload of the model too (Q8_0 dense weights, the MTP head in its own `mtp-` file): its Q8_0 weights are rounded to BF16 at load, the same speed, the same 64 tokens on our check. Revision `5b23cec` (BF16) stays the recommended file (#76, [more](engine-m5n/README.md#requirements)) |
 | 21 Dec 2026 | 🌀 **Mistral 5 Nano** writes deep in the context up to **2x faster**: a written token's attention now goes over the indexer's 2,048 positions only instead of three passes over every position, the same bits. At 125 W after a 223,936-token document 33 -> 52 tok/s, after a 459,080-token one 22 -> 42.5 tok/s, the same answers word for word ([more](engine-m5n/README.md#how-it-works)) |
 | 21 Dec 2026 | 🌀 **Mistral 5 Nano** reads long prompts **1.6-2.1x faster**: the indexer's scores with a thread a key (3.5x, the same bits), its top-2,048 from a sample's candidates in one pass (5-6x, the same lists), half of the tokens on each card. A 459,080-token document in 12.9 min instead of 27.6 and a 223,936-token one in 348 s instead of 552 at 125 W, the same answers word for word ([more](engine-m5n/README.md#how-it-works)) |
 | 20 Dec 2026 | 🌀 **Mistral 5 Nano** with a **128k, 256k or 512k** context (`-c 256k`; the model is trained for 1M): a 459,080-token document read in 27.6 min at 125 W with two hidden facts found, 22 tok/s writing at that depth ([context sizes](engine-m5n/README.md#context-sizes)) |

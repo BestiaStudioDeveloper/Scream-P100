@@ -1,6 +1,7 @@
 // mg_draft.cuh (21 Dec 2026): the host side of Glimmer's DFlash 2 drafter (kernels: mg_df2.cuh), included by mg.cu inside namespace mg after
 // Engine. A round: the target's window leaves its features (Card::wfeat); the committed rows go into the drafter's context at the next
-// draft (or before the next window); the block of R rows; the cards' top-16; the walk over the selector's lattice here.
+// draft (or before a window that has no room behind them: without drafts, eight tokens at a time); the block of R rows; the cards' top-16; the walk
+// over the selector's lattice here.
 #pragma once
 
 struct Drafter {
@@ -23,15 +24,19 @@ struct Drafter {
         int *ti1, *ti;
         __half* ff;                                                  // a read chunk's piece
     } D[NC];
-    int R = env("MG_D2_ROWS") ? std::atoi(env("MG_D2_ROWS")) : WMAX;
+    int R = env("MG_D2_ROWS") ? std::atoi(env("MG_D2_ROWS")) : 0;     // the block's rows (a guess less); 0: 4 or 8 as the text goes (rows())
+    bool own_rows = false;
     float qmin = env("MG_D2_QMIN") ? (float) std::atof(env("MG_D2_QMIN")) : 0.f;   // > 0: drafts up to the first with q under it (no plan)
     bool all = false;                                                 // every draft (the judge)
     // the plan: n drafts so that (tokens expected) x (what a token costs) - (the window's time) is largest. The chance of a draft from
-    // its q (measured on 674 places, 21 Dec), a window's time per size and a token's time as running means of this process
-    double tw[WMAX + 1] = {0, 21, 22, 25, 27, 30, 33, 36, 39}, tok_ms = 11.0;
+    // its q (measured on 7,719 places of 20 replies, 22 Dec), a window's time per size and a token's time as running means of this process
+    double tw[WMAX + 1] = {0, 19.3, 21.1, 23.5, 27.1, 30.7, 33.5, 36, 38.5}, tok_ms = 11.0;
     void window_time(int n, double s) {
         const double ms = s * 1e3;
-        if (ms < 4 * tw[n]) tw[n] += 0.05 * (ms - tw[n]);
+        if (ms < 4 * tw[n]) {   // the sizes not seen move along a little (a deeper conversation: all of them take longer)
+            const double d = ms - tw[n];
+            for (int i = 1; i <= WMAX; ++i) tw[i] += (i == n ? 0.05 : 0.02) * d;
+        }
         last_w = ms, last_n = n;
     }
     double last_w = 0, last_d = 0;
@@ -40,16 +45,60 @@ struct Drafter {
         const double a = 0.02;
         r_ms += a * (last_w + last_d - r_ms), r_tok += a * (produced - r_tok);
         tok_ms = r_ms / r_tok;
+        learn(produced - 1), rows(produced), pays(produced);
+        last_d = 0;
+    }
+    // drafts only where they pay (22 Dec): where few of them stand (free prose), a token a window is quicker than the drafter's block and a wider
+    // window. A reply's decaying sums (32 rounds) of time and tokens against a one-token window's time: when drafts are 4 % slower, none for
+    // `hold` tokens, then another try, each next pause twice as long. The replies are the same either way. MG_D2_HOLD=0: drafts always
+    int off_hold = env("MG_D2_HOLD") ? std::atoi(env("MG_D2_HOLD")) : 48, off = 0, hold = 0, tried = 0;
+    double p_ms = 0, p_tok = 0;
+    void try_drafts() { tried = 0, p_ms = 4 * tw[1], p_tok = 5; }
+    void new_reply() {
+        off = 0, hold = off_hold, f_exp = f_got = 0;
+        try_drafts();
+    }
+    void pays(int produced) {
+        if (off_hold <= 0) return;
+        if (off > 0) {
+            off = std::max(0, off - produced);
+            return;
+        }
+        if (last_d <= 0) return;   // (no room for drafts this round)
+        p_ms += last_w + last_d - p_ms / 32, p_tok += produced - p_tok / 32;
+        if (p_ms > 1.04 * p_tok * tw[1]) {
+            off = hold, hold = std::min(2 * hold, 256);
+            try_drafts();
+        } else if (++tried >= 64) hold = off_hold;
+    }
+    // the next block's rows (22 Dec): the first guesses of a block of 4 are as good as those of 8 (accepted 1.23 of 3 against 1.24 on 5,004 places)
+    // and it takes 4.0 ms, not 5.9. 8 after a block of 4 whose guesses were all offered and all stood, as long as 4 or more pay
+    int last_nd = 0;
+    double last_cum = 0;   // the chance that the whole block stood
+    void rows(int produced) {
+        if (!own_rows || last_d <= 0) return;
+        R = (R == 4 && last_nd == 3 && (produced == 4 || last_cum > 0.5)) || (R == WMAX && last_nd >= 4) ? WMAX : 4;
+    }
+    // this reply's own rate (22 Dec): the table's chances of failing, times failures seen / expected in this reply (decaying sums, 6 expected ones
+    // to begin with). Code the drafter knows by heart gets more drafts than the table alone would give it, free prose fewer
+    double f_exp = 0, f_got = 0;
+    double stands(float q) const { return 1 - std::min(1.0, (1 - chance(q)) * std::max(0.625, std::min(1.6, (f_got + 6) / (f_exp + 6)))); }
+    void learn(int stood) {
+        if (last_d <= 0) return;
+        f_exp *= 0.99, f_got *= 0.99;
+        for (int i = 0; i < std::min(last_nd, stood + 1); ++i) f_exp += 1 - chance(lastq[(size_t) i]), f_got += i >= stood;
     }
     double r_ms = 33, r_tok = 3;
     static float chance(float q) {   // how often a draft of confidence q stood when all before it did
-        static const float x[] = {0.f, 0.25f, 0.35f, 0.45f, 0.55f, 0.65f, 0.75f, 0.85f, 0.935f, 0.985f, 1.f}, y[] = {0.f, 0.21f, 0.24f, 0.42f, 0.48f, 0.57f, 0.65f, 0.70f, 0.83f, 0.98f, 0.99f};
+        static const float x[] = {0.f, 0.17f, 0.256f, 0.352f, 0.451f, 0.549f, 0.649f, 0.752f, 0.842f, 0.912f, 0.956f, 0.982f, 0.995f, 1.f};
+        static const float y[] = {0.f, 0.055f, 0.10f, 0.21f, 0.315f, 0.393f, 0.463f, 0.549f, 0.656f, 0.736f, 0.798f, 0.866f, 0.936f, 0.995f};
         int i = 1;
-        while (i < 10 && q > x[i]) ++i;
+        while (i < 13 && q > x[i]) ++i;
         return y[i - 1] + (y[i] - y[i - 1]) * std::min(1.f, (q - x[i - 1]) / (x[i] - x[i - 1]));
     }
     int inj_lo = 0, inj_hi = 0, top = 0;                             // the context's rows [inj_lo, inj_hi); top: one past the last ring row written
-    int pend = 0;                                                    // committed rows of the last window (at inj_hi ..) not in the context yet
+    int pend = 0;                                                    // committed rows (at inj_hi .., features in wfeat[0, pend)) not in the context yet
+    int inj = 0;                                                     // of them, what the running window puts into the context first
     float *hx = nullptr, *htv[NC] = {}, *hgate = nullptr;
     int* hti[NC] = {};
     std::vector<uint16_t> A, B;                                      // the selector's codebooks (BF16), in RAM
@@ -132,9 +181,10 @@ struct Drafter {
         std::thread t1([&]() { load(1); });
         load(0);
         t1.join();
-        R = std::max(2, std::min(R, WMAX));
+        own_rows = R <= 0;
+        R = own_rows ? 4 : std::max(2, std::min(R, WMAX));
         E.before_window = [this](int c) {
-            if (pend > 0) inject_window(c, inj_hi, pend);
+            if (inj > 0) inject_window(c, inj_hi, inj);
         };
     }
     // ---- the context
@@ -194,18 +244,21 @@ struct Drafter {
         g_pool.both([&](int c) { inject_chunk(c, pos0, r0, T); });
         injected(from, pos0 + T);
     }
-    void after_window(int pos0, int n) {   // rows read through windows: their features are in wfeat (the window injected the ones before)
-        done_pend();
-        inj_set(pos0);
-        pend = n;
+    void before(int pos0, int T) {   // a window of T tokens at pos0: its features go behind the waiting rows; when they do not fit, those go into the context first
+        inj = pend + T > WMAX || inj_hi + pend != pos0 ? pend : 0;
+        E.wfrow = pend - inj;
     }
-    void inj_set(int p) {
-        if (inj_hi != p) inj_lo = inj_hi = p;
+    void after() {   // the window is through
+        if (inj > 0) done_pend();
+        inj = 0;
+    }
+    void wrote(int pos0, int n) {   // the first n rows of the window at pos0 stay
+        if (inj_hi + pend != pos0) inj_lo = inj_hi = pos0;   // (then none waits)
+        pend += n;
     }
     void committed(int pos0, int n) {
         round_done(n);
-        inj_set(pos0);
-        pend = n;
+        wrote(pos0, n);
     }
     void rewound(int p) {
         flush();
@@ -286,7 +339,7 @@ struct Drafter {
     }
     // up to k drafts after the anchor (the pending token at P)
     int draft(int anchor, int P, int k, int* out) {
-        if (k <= 0 || P + R > M.ctx || inj_hi + pend != P) return 0;
+        if (k <= 0 || P + R > M.ctx || inj_hi + pend != P || (off > 0 && !all)) return 0;
         const double t0 = now_s();
         k = std::min(k, R - 1);
         deq_q4k_row(M.embd + (size_t) anchor * NBN * QB, NBN, hx);
@@ -334,16 +387,17 @@ struct Drafter {
             out[nd++] = prev;
         }
         if (!all && qmin <= 0.f) {
-            double cum = 1, exp = 1, best = tok_ms - tw[1];
+            double exp = 1, best = tok_ms - tw[1];
             int bn = 0;
+            last_cum = 1;
             for (int i = 0; i < nd; ++i) {
-                cum *= chance(lastq[(size_t) i]), exp += cum;
+                last_cum *= stands(lastq[(size_t) i]), exp += last_cum;
                 const double v = exp * tok_ms - tw[i + 2];
                 if (v > best) best = v, bn = i + 1;
             }
             nd = bn;
         }
-        last_d = (now_s() - t0) * 1e3;
+        last_d = (now_s() - t0) * 1e3, last_nd = nd;
         t_draft += now_s() - t0;
         ++rounds, offered += nd;
         return nd;

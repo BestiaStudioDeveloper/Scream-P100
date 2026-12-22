@@ -574,7 +574,8 @@ struct Engine {
         else if (xw == 2) k_joinp<2, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
         else k_joinp<1, SG_O><<<T, 1024, 0, K.st>>>(K.part, ss, K.XF, K.X, k, K.c, K.x, pw, wn, K.lx);
     }
-    std::function<void(int)> before_window;   // the drafter: the last window's committed rows into its context before they are overwritten
+    std::function<void(int)> before_window;   // the drafter: the committed rows still waiting into its context before they are overwritten
+    int wfrow = 0;                            // the window's features go to rows wfrow .. of Card::wfeat (behind the waiting ones)
     void window(int c, int pos0, int T) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));
@@ -588,7 +589,7 @@ struct Engine {
             Layer& L = K.L[(size_t) il];
             if (K.wfeat)   // the drafter's features (mg_draft.cuh)
                 for (int k = 0; k < 5; ++k)
-                    if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat, nullptr);
+                    if (FEAT_L[k] == il) k_d2_feat<<<cdiv(T * N, 256), 256, 0, K.st>>>(K.x, T, k, K.wfeat + (size_t) wfrow * D2FC, nullptr);
             lr_T(K, QKV, L.qkvg, K.lx, T, K.qkvg, QKVG);   // (its vector: made by the join before)
             k_qkw<<<dim3(QHC + 1, T), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, (size_t) T * QKVG);
             const int win = L.swa ? M.swa_window : 0, last = pos0 + T - 1;
@@ -1033,9 +1034,10 @@ struct MgServe : q4e::ServeEngine {
             hi = std::max(hi, pos + T);
             if (g_il && n - i <= short_read) {   // a short rest (a chat's next turn): windows, 40 ms for 8 tokens; the chunk path takes 100 and more
                 int nx[WMAX];
+                if (dr) dr->before(pos, T);
                 E.runw(ids + i, T, pos, nx);
                 next = nx[T - 1], row0 = T - 1;
-                if (dr) dr->after_window(pos, T);
+                if (dr) dr->after(), dr->wrote(pos, T);
             } else {
                 next = E.run(ids + i, T, pos, -1, nullptr, i + T >= n);
                 if (dr) dr->after_chunk(pos, T, end);
@@ -1045,6 +1047,7 @@ struct MgServe : q4e::ServeEngine {
             if (!chunk_done(i)) return -1;
         }
         nprompt = (int) toks.size();
+        if (dr) dr->new_reply();
         if (g_il) pk.take(snaps, nprompt, hi);
         return next;
     }
@@ -1058,9 +1061,9 @@ struct MgServe : q4e::ServeEngine {
         hi = std::max(hi, (int) toks.size() + n);
         if (g_il) {
             const double t0 = now_s();
+            if (dr) dr->before((int) toks.size(), n);
             E.runw(win, n, (int) toks.size(), next);
-            if (dr) dr->window_time(n, now_s() - t0);
-            if (dr) dr->done_pend();   // (the window injected them first)
+            if (dr) dr->window_time(n, now_s() - t0), dr->after();
         }
         else next[0] = E.run(win, 1, (int) toks.size());
         wtok.assign(win, win + n);
@@ -1242,25 +1245,47 @@ static int judge_main(Model& M, Engine& E, const std::string& path, const std::s
     if (!f) throw std::runtime_error("cannot open " + seqs);
     double hit[WMAX] = {}, acc = 0;
     long n = 0;
-    for (int h[2], id = 0; std::fread(h, 4, 2, f) == 2 && id < 40; ++id) {
+    std::vector<int> rows;   // MG_JUDGE_ROWS=8,4,3: blocks of these sizes at every anchor
+    for (const char* s = env("MG_JUDGE_ROWS"); s && *s; s = std::strchr(s, ',') ? std::strchr(s, ',') + 1 : nullptr) rows.push_back(std::max(2, std::min(WMAX, std::atoi(s))));
+    if (rows.empty()) rows.push_back(dr.own_rows ? WMAX : dr.R);
+    std::vector<double> rms(rows.size()), racc(rows.size());
+    std::FILE* lg = env("MG_JUDGE_LOG") ? std::fopen(env("MG_JUDGE_LOG"), "wb") : nullptr;   // per anchor: record, position, drafts, good (bits), q[7]: tools/df2/plan_sim.py
+    static const int step = env("MG_JUDGE_STEP") ? std::max(1, std::atoi(env("MG_JUDGE_STEP"))) : 1;   // every step-th record
+    for (int h[2], id = 0; std::fread(h, 4, 2, f) == 2; ++id) {
         std::vector<int> t((size_t) h[1]);
         if (std::fread(t.data(), 4, t.size(), f) != t.size()) break;
+        if (id % step) continue;
         S.rewind(0);
         const int T = h[1];
         for (int P = h[0] + 1; P < T - 1; P += stride) {
             const int at = (int) S.toks.size();
             S.prefill(t.data() + at, P - at, [](int) { return true; });
-            int d[WMAX];
-            const int k = S.draft(t[(size_t) P], WMAX - 1, d);
-            bool ok = true;
-            for (int i = 0; i < k; ++i) {
-                const bool good = P + 1 + i < T && d[i] == t[(size_t) (P + 1 + i)];
-                hit[i] += good, ok = ok && good, acc += ok;
+            for (size_t ri = 0; ri < rows.size(); ++ri) {
+                int d[WMAX];
+                dr.R = rows[ri];
+                const double t0 = now_s();
+                const int k = S.draft(t[(size_t) P], WMAX - 1, d);
+                rms[ri] += (now_s() - t0) * 1e3;
+                bool ok = true;
+                int good_bits = 0;
+                for (int i = 0; i < k; ++i) {
+                    const bool good = P + 1 + i < T && d[i] == t[(size_t) (P + 1 + i)];
+                    ok = ok && good, racc[ri] += ok, good_bits |= good << i;
+                    if (ri == 0) hit[i] += good, acc += ok;
+                }
+                if (lg) {
+                    const int r[4] = {id, P, k | rows[ri] << 8, good_bits};
+                    float q[WMAX - 1] = {};
+                    std::copy(dr.lastq.begin(), dr.lastq.end(), q);
+                    std::fwrite(r, 4, 4, lg), std::fwrite(q, 4, WMAX - 1, lg);
+                }
             }
             ++n;
         }
     }
     std::fclose(f);
+    if (lg) std::fclose(lg);
+    for (size_t ri = 0; ri < rows.size(); ++ri) std::fprintf(stderr, "mg: judge: blocks of %d: %.2f ms, accepted %.3f\n", rows[ri], rms[ri] / n, racc[ri] / n);
     std::fprintf(stderr, "mg: judge: %ld anchors, accepted %.3f; by place", n, acc / n);
     for (int i = 0; i < WMAX - 1; ++i) std::fprintf(stderr, " %.3f", hit[i] / n);
     std::fprintf(stderr, "\n");

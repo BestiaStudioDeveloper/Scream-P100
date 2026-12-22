@@ -159,6 +159,24 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
       host buffers. With tonight's pipeline there are more such copies, so peer access itself now goes off when the start-up test
       fails and the driver stages every one of them through host memory; a second test at start checks such a copy. The same bits as
       with P2P, and with P2P switched off on our board 33,577 tokens read at 764 tok/s (775 with P2P; #78's buffers 648 of 717).
+- **22 Dec 2026 (afternoon):** 🔆 **Muse Glimmer 1.5 writes 88 tok/s, and drafts no longer slow free prose down.**
+  - **The problem.** In code most drafts stand; in free prose, poetry and languages the drafter knows less well, only one in four or five
+    does. There a round (the drafter's block and a wider window) cost as much as it saved: the slowest texts wrote 48-50 tok/s, one
+    token at a time gives 52.
+  - **Pauses.** When the last ~32 rounds of a reply were 4 % slower than one token at a time, the drafts stop for 48 tokens (then 96, 192,
+    256) and are tried again. The first version stopped after 12 rounds and also hit prose that drafts do help (62.5 -> 61.9 tok/s).
+  - **Blocks of 4 or 8.** The first three guesses of a block of 4 stand as often as those of a block of 8 (1.23 against 1.24, on 5,004
+    positions), and the block takes 4.0 ms instead of 5.9.
+  - **How often drafts stand.** The table from the drafter's confidence to the chance of a draft came from 674 positions and was too
+    optimistic; it now comes from 7,719, corrected by what stood in the running reply. Without that correction two code replies lost 4-6 %.
+  - **Idle drafter.** The model's features go into the drafter's context up to 8 tokens at once instead of after every token, so a paused
+    reply runs at the full 52 tok/s.
+  - **On the cards** at 125 W, the morning's build against this one: 81.4 -> 84.5 tok/s on 16 new prompts nothing was tuned on (15 of them
+    faster, the slowest 48.9 -> 54.3, one reasoning prompt 5 % slower). On the prompts used for tuning 86.0 -> 88.6 (20) and
+    71.0 -> 75.4 (12, mostly prose); at 185 W 92.0 -> 94.1 and 74.9 -> 79.3, one code reply 6 % slower. All 48 replies are the same.
+  - **How it was tuned.** `tools/df2/plan_sim.py` walks a rule through logged replies without the cards (a reply does not depend on its
+    drafts). The table comes from the 20 prompts' replies, the other settings were picked on those and the 12 more, and the 16 new prompts
+    were written after everything was fixed.
 - **22 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 85 tok/s with drafts and reads 18 % faster.**
   - **Drafts.** Meta's DFlash 2 drafter (5 layers of the model's width) runs on both cards, 1.0 GiB each. The model checks up to 7
     drafts in one window, and the number offered follows the drafter's own confidence and the measured time of each window size.

@@ -11,7 +11,8 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 
 | | 125 W (the cards' own limit here) | 185 W (reading: opt-in `MG_READ_POWER`) | 20 Dec, 125 / 185 W |
 |---|---|---|---|
-| writing with the DFlash 2 drafter, average of 20 prompts | **85 tok/s** (code up to 137) | 95 tok/s ¹ | |
+| writing with the DFlash 2 drafter, average of 20 prompts | **88 tok/s** (code up to 130) | 94 tok/s ¹ | |
+| the same, 16 new prompts written after the tuning: code, reasoning, prose | **84 tok/s** (54-116) | | |
 | writing without a drafter | **52 tok/s** | | 48 / 49.3 |
 | reading 3,635 tokens (chunks of 1024) | **413 tok/s** | 489 tok/s | 349 / 399 |
 | reading 32,715 tokens | **379 tok/s** | 441 tok/s | 325 / 372 |
@@ -38,8 +39,8 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 - **The 22 Dec build against the 20 Dec one:**
   - reading gives the same bits: the last 64 rows of logits and the drafter's five layer inputs on three texts (`cmp`);
   - writing uses other kernels (`k_lr`, `k_wattn`), so its last bits differ; the KL against llama.cpp is the same (0.0013);
-  - with drafts and without them, 20 of 20 greedy replies are the same tokens, and a token's logits are the same in a window of
-    1, 2, 3, 5 or 8 at depths of 300, 2,200 and 5,000 tokens.
+  - with drafts and without them, 20 of 20 greedy replies are the same tokens (28 of 28 others the same as the first drafter build's),
+    and a token's logits are the same in a window of 1, 2, 3, 5 or 8 at depths of 300, 2,200 and 5,000 tokens.
 - **Not yet:** pictures (the mmproj).
 
 ## Layout on the cards
@@ -64,9 +65,17 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
 
 - **A round:** the block runs on both cards, the host walks the selector's lattice over the 16 best tokens of each position, and the
   model checks the drafts in one window of up to 8 tokens. The tokens that stand are the ones the model would have written.
-- **How many drafts:** chosen each round from the drafter's own confidence (calibrated on 674 positions) and the measured time of a
-  window of 1..8 tokens, so a hard passage costs little.
-- **What it gives:** 1.9 drafts stand of 3.3 offered, 2.9 tokens a round. Of a full block of 7, 2.97 stand, the same number our
+- **How many drafts:** chosen each round from the drafter's own confidence and the measured time of a window of 1..8 tokens, so a hard
+  passage costs little. How often a draft of a given confidence stands was measured on 7,719 positions of 20 replies, and the engine
+  corrects that table by what it sees in the running reply: code the drafter knows well gets more drafts, free prose fewer.
+- **Blocks of 4 or 8 (`MG_D2_ROWS`):** the first three guesses of a block of 4 are as good as those of a block of 8 (1.23 stand against
+  1.24, on 5,004 positions), and the block takes 4.0 ms instead of 5.9. A round uses 4 rows, and 8 after a block of 4 whose guesses all
+  stood or were likely to, for as long as four or more drafts pay.
+- **Pauses (`MG_D2_HOLD`):** in free prose the model may reject most drafts, and then the drafter costs more than it saves. When the last
+  ~32 rounds of a reply were 4 % slower than writing one token at a time, the drafts stop for 48 tokens and are tried again; each further
+  pause is twice as long, up to 256 tokens. The features of up to 8 tokens go into the drafter's context at once, so a paused reply runs
+  as fast as one without the drafter.
+- **What it gives:** 1.7 drafts stand of 2.6 offered, 2.7 tokens a round. Of a full block of 7, 2.97 stand (674 positions), the same number our
   PyTorch copy of the drafter gets on the CPU (`tools/df2/`).
 - **A sampled reply** is drawn from the model's own logits with the same random numbers, with drafts or without.
 
@@ -196,7 +205,7 @@ python3 serve/test_long.py http://127.0.0.1:8080 DOC  # a document and a questio
 
 Through the server:
 
-- six replies of 400 tokens, greedy and sampled: 73-114 tok/s with the drafter, 53-54 without it, the same text (125 W);
+- six replies of 400 tokens, greedy and sampled: 76-110 tok/s with the drafter, 53-54 without it, the same text (125 W);
 - a 98,394-token document with two hidden facts: both found; asked again, the answer came in 3.5 s;
 - the tool call came back as `get_weather {"city": "Ljubljana", "days": 3}`, with `days` typed as an integer.
 
@@ -217,8 +226,9 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 
 | Switch | Default | What it does |
 |---|---|---|
-| `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 85 tok/s, the same replies |
-| `MG_D2_ROWS` | 8 | the drafter's block: the last token and up to 7 drafts |
+| `MG_DRAFTER` (server), `--drafter` | none | Meta's DFlash 2 drafter: 52 -> 88 tok/s, the same replies |
+| `MG_D2_ROWS` | 0 | the drafter's block. 0: 4 or 8 rows as the text goes; 2-8: always this many (the last token and one draft less) |
+| `MG_D2_HOLD` | 48 | tokens of the first pause when drafts do not pay (0: drafts always). The replies are the same |
 | `MG_D2_QMIN` | 0 | 0: the planned number of drafts; above 0: drafts up to the first one with a confidence under it |
 | `MG_LR` | 1 | the interleaved rows and `k_lr`. 0: the 20 Dec kernels (ggml's row order, one token at a time, no drafter, no snapshots) |
 | `MG_WATTN` | 1 | the windows' f16 attention (0: `k_attn_part`) |
@@ -275,6 +285,8 @@ Other switches:
 - **`tools/p2pbench.cu`**, **`tools/joinbench.cu`**: the exchange of 1-8 rows between the cards inside a kernel. A `float2` store to the other
   card is split into 4-byte stores by the compiler; one `unsigned long long` store took 8 rows from 465 to 51 us.
 - **`tools/df2/`**: the drafter in PyTorch on the CPU (`df2_mg_torch.py`), judged on the engine's own replies (`collect_replies.py`).
+  `plan_sim.py` walks a rule for the number of drafts, the block and the pauses through logged replies without the cards: it
+  predicted +4 % and +8 % for the rules above on two sets of prompts, and the cards gave +3 % and +6 % (+4 % on 16 new ones).
 
 ## Credits
 

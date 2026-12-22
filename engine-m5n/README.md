@@ -109,7 +109,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   the other card's sums, and both cards used to stop there until the copy had crossed (1.9 s of a 32 s fast read). In groups of 4 chunks
   or more a block's work is now cut into four stages at those points, and the stages of neighbouring chunks alternate: while one
   chunk's sums cross, the next chunk's mixer or experts run. The same kernels on the same rows, every recurrent state in its order:
-  the same bits. Cold, 33,577 tokens: 744 -> 774 tok/s, with fast reading 1,109 -> 1,160. Groups of 3 lose more than they hide.
+  the same bits. Cold, 33,577 tokens: 744 -> 774 tok/s, with the FP16 read of that day 1,109 -> 1,160. Groups of 3 lose more than they hide.
 - **Less work a token when reading** (22 Dec, afternoon). At 125 W a P100 reading a prompt sits at its power limit, so filling its
   idle gaps gains nothing (we tried: the experts beside the mixer, the same time) and only fewer operations help:
   - *The experts' zeros* (`M5N_PF_ZERO`, `k_moe_dn0`, `k_moe_dnh0`). relu² leaves 86 % of an expert's hidden units exactly 0. The DOWN
@@ -118,7 +118,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   - *Attention as tiled products* (`M5N_ATTNT=5`, `k_attn5_*`). Every token attends over its own list of 2,048 positions, so the
     scores were taken key by key with a shuffle tree each. Now a tile is one token's 8 heads by 256 keys: 16 dimensions at a time are
     widened into shared memory and every lane keeps 8 x 4 sums in registers. 36 -> 9.3 ms a chunk of 2,048, in FP32, twice as fast as the
-    FP16 kernel was, so fast reading uses it too.
+    FP16 kernel was, so the FP16 read uses it too.
   - *The indexer the same way* (`M5N_IDX2=3`, `k_idx_score_T5`): 8 queries x 4 heads by 256 keys a tile, 1.6x faster at 230k.
   - *GDP's rows without bank conflicts* (`k_gdp_core_T3`): a row's 128 values lie in shared memory so that a warp's 16-byte reads touch every
     bank once, 1.5x; its short convolution computes a chunk's tokens side by side (`k_gdp_conv_P`), 3.8x. Both the same bits.
@@ -127,7 +127,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 
   Attention, indexer and chunk size sum the same f32 products in another order, so other last bits, as between any two chunk sizes. Over seven
   real texts (57,337 positions) the text's own next token is predicted exactly as well as before: +0.000003 ± 0.00003 nats, the same top token
-  at 99.9 %. `M5N_ATTNT=2 M5N_IDX2=2 M5N_CHUNK=2048` gives the earlier bits. Cold, 33,577 tokens: 768 -> 980 tok/s, fast reading 1,156 -> 1,440.
+  at 99.9 %. `M5N_ATTNT=2 M5N_IDX2=2 M5N_CHUNK=2048` gives the earlier bits. Cold, 33,577 tokens: 768 -> 980 tok/s, the FP16 read of that day 1,156 -> 1,440.
 - **The read's buffers belong to the experts while the model writes** (`M5N_PF_POOL`, 22 Dec, afternoon). A chunk of 4,096 tokens needs 1.4 GiB of
   buffers a card, which used to lie there unused during writing. Now a read borrows the last expert slots for them, as many as its chunks need (a
   short next turn takes a few), and gives them back at its end. Writing has 510 more expert halves a card in VRAM than this morning, although
@@ -294,9 +294,9 @@ experts in VRAM and writes a little slower. Measured at 125 W, the current uploa
 
 | `-c` | Experts in VRAM | Writing, short prompt | Long prompts |
 |---|---|---|---|
-| `128k` | 48 % (36) | ~101 tok/s at an 8k context (70–71) | 33,577 tokens read at 980 tok/s (test program), then 74 tok/s writing (44) |
-| `256k` | 43 % (31) | (54, the first answer after loading) | through the server a 223,936-token document in 250 s (897 tok/s), then 65 tok/s writing (52) |
-| `512k` | 31 % (19) | (43, the first answer after loading) | through the server a 459,080-token document in 9.4 min (813 tok/s), then 54 tok/s writing (42.5) |
+| `128k` | 48 % (36) | ~101 tok/s at an 8k context (70–71) | 33,577 tokens read at 1,490 tok/s (test program; 990 in FP32), then 74 tok/s writing (44) |
+| `256k` | 43 % (31) | (54, the first answer after loading) | through the server a 223,936-token document in 168 s (1,335 tok/s; 250 s in FP32), then 65 tok/s writing (52) |
+| `512k` | 31 % (19) | (43, the first answer after loading) | through the server a 459,080-token document in 6.6 min (1,164 tok/s; 9.4 min in FP32), then 54 tok/s writing (42.5) |
 
 Both server documents had two facts hidden at 5 % and 60 % of the text; the model found both. Before 21 Dec the indexer made long
 reads much slower (552 s and 27.6 min for the two documents); see [How it works](#how-it-works). The model is trained for 1M (1,048,576), which would need the K/V

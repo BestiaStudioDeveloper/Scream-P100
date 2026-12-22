@@ -107,8 +107,8 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 - **22 Dec 2026 (morning):** 🚀 **q4e writes sampled replies 14-16 % faster, the same tokens.** A sampled token brought its whole
   row of 248,320 logits to the host to find the 64 best, ~0.8 ms a token; now the cards sort their blocks, a request's `logit_bias`
   added there, and the host merges short lists. The MTP layer drafts after the token the sampler took (it followed the greedy one).
-  Temperature 0.7 with top-p 0.95: 121.9 -> 141.5 tok/s at 125 W; greedy as before. The prompt reader's buffers share one pool a
-  card, so `Q4E_PF_CHUNK=4096` fits beside three slots: a 36k read 1,787 -> 1,884 tok/s, greedy writing 0-2 % slower than with
+  Temperature 0.7 with top-p 0.95: 121.9 -> 141.5 tok/s at 125 W (chunks of 2048; 139.2 with 4096); greedy as before. The prompt reader's buffers share one pool a
+  card, so `Q4E_PF_CHUNK=4096` fits beside three slots: a 36k read 1,787 -> 1,884 tok/s, sampled writing 11-15 % faster than before, greedy 0-2 % slower than with
   chunks of 2048. All 15 seeded texts, the short prompts, a 36k and a 137k read are the same bit for bit. DFlash 2 is ported and off:
   it does not pay here ([docs/Q4E.md](Q4E.md#sampled-replies-and-a-smaller-reader-22-dec-2026)).
 - **22 Dec 2026:** 🤝 **Four P100s on `main`, opt-in** (Leachman-p100, #79): the four-card proof of concept for Flash-Next

@@ -13,5 +13,6 @@ export M5N_READ_POWER="${M5N_READ_POWER-}"
 export M5N_MTP="${M5N_MTP:-0}"
 # drafts from the conversation itself, checked in windows: the same answers, faster where a reply repeats the conversation (0: none)
 export M5N_LOOKUP="${M5N_LOOKUP:-3}"
-# M5N_PF_HALF=1 (opt-in, lossy): prompts read in FP16, about 1.45x faster (README.md, "Fast reading")
+# prompts are read in FP16 with short sums, 1.5x faster than FP32 with no loss we can measure; M5N_PF_HALF=0: in FP32 (README.md, "Reading in FP16 or FP32")
+export M5N_PF_HALF="${M5N_PF_HALF:-1}"
 exec "${PY:-python3}" "$D/serve/m5n_server.py" "$@" --engine "${M5N_BIN:-$D/m5n}" --tok "${M5N_TOK:-$D/serve/m5n_tok}"

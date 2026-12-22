@@ -7,14 +7,14 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 
 ## Speed (22 Dec 2026, two P100 at 125 W)
 
-| | FP32, the default | `M5N_PF_HALF=1` ([fast reading](#fast-reading-a-switch-off-by-default), lossy) |
+| | FP16, the default | `M5N_PF_HALF=0` ([FP32](#reading-in-fp16-the-default-or-fp32-a-switch)) |
 |---|---:|---:|
-| 📖 Reading 4,198 tokens | **780 tok/s** | **1,070 tok/s** |
-| 📖 Reading 33,577 tokens | **980 tok/s** | **1,440 tok/s** |
-| 📖 A 223,936-token document (server) | **250 s · 897 tok/s** | **173 s · 1,293 tok/s** |
-| 📖 A 459,080-token document (server) | **9.4 min · 813 tok/s** | **6.8 min · 1,129 tok/s** |
+| 📖 Reading 4,198 tokens | **1,100 tok/s** | **810 tok/s** |
+| 📖 Reading 33,577 tokens | **1,490 tok/s** | **990 tok/s** |
+| 📖 A 223,936-token document (server) | **168 s · 1,335 tok/s** | **250 s · 897 tok/s** |
+| 📖 A 459,080-token document (server) | **6.6 min · 1,164 tok/s** | **9.4 min · 813 tok/s** |
 | ✍️ Writing code, short prompt | **101 tok/s** | the same |
-| ✏️ Rewriting a Python file with docstrings added (server, the whole reply, drafts from the conversation) | **98 tok/s** | **108 tok/s** (it words the reply differently) |
+| ✏️ Rewriting a Python file with docstrings added (server, the whole reply, drafts from the conversation) | **108 tok/s** | **101 tok/s** (it words the reply differently) |
 | ✍️ Writing after 33,577 / 223,936 / 459,080 tokens | 74 / 65 / 54 tok/s | the same |
 
 All reads start from empty expert slots, in chunks of 4,096 tokens, layer by layer in groups of up to 6 chunks. Nothing here raises a
@@ -25,9 +25,9 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 
 | | |
 |---|---|
-| Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0023 against llama.cpp on the same file, the same top-1 on 151/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
+| Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0022 against llama.cpp on the same file with either [read](#reading-in-fp16-the-default-or-fp32-a-switch) (FP16 or FP32), the same top-1 on 151/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
 | Writing | one token at a time; ggml-org's current upload keeps its dense weights in Q8_0 and `m5n` reads them as stored (revision `5b23cec` with BF16 dense weights writes about a fifth slower). Sampled replies (temperature 0.7) are as fast as greedy ones: the pick comes from the cards' top-k, the same tokens |
-| Reading | in chunks of 4,096 tokens (2,048 before 22 Dec afternoon), layer by layer, FP32 unless `M5N_PF_HALF=1`; a conversation's next turn reads only its new tokens |
+| Reading | in chunks of 4,096 tokens (2,048 before 22 Dec afternoon), layer by layer, in FP16 with short sums unless `M5N_PF_HALF=0` (FP32); a conversation's next turn reads only its new tokens |
 | Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: with the Q8_0 upload 128k leaves 48 % of the experts in VRAM, 256k 43 %, 512k 31 %. In both long documents above the model found two facts hidden at 5 % and 60 % of the text. 1M would need the K/V split across the cards |
 | Pictures | with the model's mmproj, encoded on the CPU by llama.cpp's mtmd (`serve/m5n_vis`): a 644×504 picture is 431 rows in ~24 s on 14 cores, then read like text; a later turn with the same picture reuses it (tested: the 1969 front page read right, its headline quoted) |
 | Not yet | drafts that always pay (see [verify windows](#how-it-works)); several conversations at once |
@@ -132,6 +132,19 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   buffers a card, which used to lie there unused during writing. Now a read borrows the last expert slots for them, as many as its chunks need (a
   short next turn takes a few), and gives them back at its end. Writing has 510 more expert halves a card in VRAM than this morning, although
   the chunks doubled: code 94 -> 96 tok/s (1,024 tokens, both builds in turn on the same prompt), the same bits, reading as fast as before.
+- **FP16 with short sums** (`M5N_HG`, `k_hgc`, 22 Dec, late evening). What the FP16 read loses, it loses in the sums: cuBLAS's Hgemm adds the products of thousands
+  of columns in one FP16 chain, and every addition rounds at the size of the whole sum (0.8-1.4 % error on a chunk's big products). Our kernel restarts the chain every
+  128 columns and adds the parts up at the end: **0.12 %**, 7-11x less, for 10 % more time than Hgemm (22.0 against 20.0 ms for 9,264 x 3,072 by 4,096 tokens; Sgemm: 35.4).
+  A tile is 128 tokens by 128 rows, the Q8_0 weights are decoded in the tile (`bench/mb_hgc.cu`). Adding the parts up in FP32 instead
+  (`M5N_HG=3`) is no closer to the FP32 read, and no single matrix stands out: with all of them in FP32 except the half sums the cards exchange, the top token still is the same at 99.5 %.
+  - *The experts skip single zeros* (`M5N_DNR`, `k_moe_dnr`). `HFMA2` needs its two products paired. The pair used to be two neighbouring hidden units, and both had to be 0 for all
+    four picks of a warp to be skipped (29 %). Paired by two output rows instead, every single unit counts (54 %): 3.6 -> 3.1 ms, and the sums are cut every 512 columns, so the error drops too.
+  - *UP in tiles of 64 picks* (`M5N_UP64`): a decoded weight serves twice the picks, the same bits.
+  - *The router's and the latents' products split between the cards* (`M5N_RSPLIT`), half the tokens each.
+  - *In both reads, the same bits:* a group's first picks are computed once instead of twice (`M5N_RT_KEEP`), neighbouring expert halves cross PCIe in one copy (`M5N_RUN_COPY`), and
+    the indexer's lists are taken for 112 queries at a time so that every SM has work (`M5N_NQ`).
+
+  Cold, 33,577 tokens at 125 W: 1,440 -> **1,490 tok/s**, with half the deviation from FP32.
 - **An expert's zeros when writing** (22 Dec, evening). relu² leaves only ~14 % of an expert's hidden units above 0, and a unit that is 0 adds nothing to its
   DOWN product. By rows, as the GGUF has them, a P100 still had to read every weight. Now the DOWN halves lie by columns in RAM and in VRAM (`M5N_DNCOL`,
   `k_exp_dnc`; the same bytes, turned at load): a warp's ballot finds the units above 0 and only their columns are read and multiplied, each
@@ -175,52 +188,53 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   hash, and `img_keys` let a later turn's prefix match it). `--vis-max-tokens` (1024) scales big pictures down, since the CPU
   encode takes about 60 ms a row.
 
-## Fast reading (a switch, off by default)
+## Reading in FP16 (the default) or FP32 (a switch)
 
-`M5N_PF_HALF=1` reads prompts **1.5x faster at 33k tokens** by doing most of a chunk's arithmetic in FP16, which a P100 runs at
-twice its FP32 rate: the dense GEMMs and the routed experts. It is lossy, so it stays a
-switch: without it every read is FP32. Writing is the same either way, and so are the places where a rounding could flip a
-decision: the router, the attention, the indexer and GDP's recurrence stay in FP32.
+A P100 computes FP16 at twice its FP32 rate. Since 22 Dec (late evening) prompts are read that way by default: the dense products and the routed experts of a chunk in FP16
+with short sums ([how](#how-it-works)), everything where a rounding could flip a decision in FP32 (the router, the attention, the indexer, GDP's recurrence). Writing is the
+same either way. The FP32 read is one variable away, 1.5x slower, and gives the bits it always gave:
 
 ```bash
-M5N_PF_HALF=1 PY=python3 bash engine-m5n/serve/run_server.sh --model ...     # the same command as below
+M5N_PF_HALF=0 PY=python3 bash engine-m5n/serve/run_server.sh --model ...     # read in FP32
 ```
 
-**What it costs: about 0.06 %.** Seven real texts of 8,192 tokens, each read both ways. At every position we compared
-how well the read predicts the text's own next token (its negative log likelihood, NLL; lower is better; `M5N_NLL=1` and
-`tools/nll.py` repeat it on your texts):
+**What FP16 costs: nothing we can measure.** Seven real texts of 8,192 tokens, each read both ways. At every position we compared how well the read predicts the text's own
+next token (its negative log likelihood, NLL; lower is better; `M5N_NLL=1` and `tools/nll.py` repeat it on your texts):
 
-| Text | Positions | NLL, FP32 | Change with fast reading | Same top token |
+| Text | Positions | Change against FP32 | Same top token | the earlier FP16 read |
 |---|---:|---:|---:|---:|
-| English (3 texts) | 24,573 | 1.9150 | +0.0004 ± 0.0004 | 98.2 % |
-| A smaller language (3 texts) | 24,573 | 1.6605 | +0.0007 ± 0.0004 | 98.4 % |
-| C++ code (1 text) | 8,191 | 0.9202 | +0.0011 ± 0.0009 | 98.7 % |
-| **All** | 57,337 | | **+0.0006 ± 0.0003** | 98.3 % |
+| English (3 texts) | 24,573 | +0.0003 ± 0.0002 | 99.2 % | +0.0004 ± 0.0004, 98.2 % |
+| A smaller language (3 texts) | 24,573 | -0.0005 ± 0.0003 | 99.2 % | +0.0007 ± 0.0004, 98.4 % |
+| C++ code (1 text) | 8,191 | +0.0005 ± 0.0005 | 99.3 % | +0.0011 ± 0.0009, 98.7 % |
+| **All** | 57,337 | **0.0000 ± 0.0002** | 99.2 % | +0.0006 ± 0.0003, 98.3 % |
 
-± is one standard error of the mean. Over all texts together the change is just past its noise: 0.0006 nats, a perplexity 0.06 % higher,
-and no text or language stands out. (With this morning's chunks of 2,048 the same texts gave +0.0003 ± 0.0003.) It is not bit-exact, though. Single positions do move (by 0.03 nats on average), and where two tokens are
-nearly tied the other one may win, so a long greedy reply can choose other words. On our four check prompts the KL against
-llama.cpp stays close to FP32's (0.0003-0.0035 against 0.0003-0.0022), and the two facts hidden in the 223,936-token and the
-459,080-token document are found with the same answers. If a reply has to be reproducible to the bit, leave the switch off.
+± is one standard error of the mean. That is the average; it is not the same to the bit. A single position moves by 0.015 nats, half of what it did with cuBLAS's long FP16
+sums, and FP32 itself moves by 0.0004-0.004 when only the order of some of its sums changes.
 
-**Why it is not the default: 120 hidden words.** Two documents of ~225,000 tokens with 40 and 80 sentences of one pattern spread
-over them ("the password of the Perth office is falcon"), each asked for on its own through the server, with room to finish the
-reasoning:
+**Hidden passwords.** 240 sentences of one pattern ("the password of the Perth office is \"falcon tulip\"") spread over a real document, then all 240 asked for in another order;
+a password counts when the model puts every token of it first:
 
-| | FP32 | Fast reading |
-|---|---|---|
-| 40 passwords | 40 | 39 |
-| 80 passwords and locker words | 80 | 80 |
+| Document | FP32 | FP16 |
+|---|---:|---:|
+| 103,779 tokens | 236 of 240 | 236 of 240 |
+| 105,158 tokens | 236 of 240 | 236 of 240 |
+| 231,417 tokens | 235 of 240 | 234 of 240 |
+| 234,906 tokens | 232 of 240 | 233 of 240 |
+| **All** | **939 of 960** | **939 of 960** |
 
-The one miss is real: fast reading answered "fallon" for "falcon" in both runs of the first document, FP32 "falcon" in both. In
-the second document fast reading got the same word right. So it finds everything it is asked for, but once in 120 it misread one
-letter of a word. For summaries and questions that hardly matters; where names, numbers or code have to be copied exactly, read in FP32.
+Neither finds them all: asked for 240 passwords at once, this model confuses a few, and mostly the same ones both ways. The probability of the right password moves by -0.001 ± 0.004, +0.003 ± 0.007 and +0.000 ± 0.007 nats on the last three.
+Near ties do flip: one password only FP32 found, another only FP16.
 
-**And whole answers** (measured with this morning's build). 44 questions about a passage (28 in the smaller language, 16 in English), answered greedily through the server
-after a read of each kind. 8 answers are the same to the letter; the rest part ways at some nearly tied token. FP32 does that too when
-only its chunk size changes (16 of 22 the same with chunks of 1,024 instead of 2,048), but less often. A judge who did not know which
-answer was which compared the 33 pairs that differ and are complete enough: 23 equal, FP32 better in 7, fast reading in 3, with 26
-against 33 small slips in all. That leans to FP32 but is within chance (sign test p = 0.34).
+**And one question at a time**, through the server with room to finish the reasoning: two documents of ~225,000 tokens with 40 and 80 hidden words. **All 120 found, as in FP32.**
+That is the test the earlier FP16 read failed: it read "falcon" as "fallon"; this one reads it right. The 80 asked again in other words: 80 of 80 both ways. The room matters: with replies cut at 500 tokens,
+3 of the 80 ended while the model was still listing every password it had seen (none in FP32); the same three are right with 2,500.
+
+**When to read in FP32:** when a reply has to be the same to the bit as an earlier one, or when you compare with llama.cpp. Single words of a long greedy reply can differ
+between the two, because somewhere two tokens are nearly tied.
+
+The first FP16 read of 21-22 Dec (cuBLAS Hgemm, `M5N_HG=0 M5N_DNR=0`) deviated twice as much and was an opt-in switch. With it a judge compared 33 pairs of whole answers without
+knowing which was which: 23 equal, FP32 better in 7, FP16 in 3, within chance (sign test p = 0.34). We have not repeated that comparison with the present read. Its other
+numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ## Requirements
 
@@ -313,7 +327,9 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 |---|---|---|
 | `M5N_CHUNK` | 0 (test program), 4096 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
 | `M5N_XS` | 2 | reading: the GEMM before each exchange in this many token slices of 1,024 or more, each copied while the next computes (1: one GEMM, then the copy); the same logits |
-| `M5N_PF_HALF` | 0 | **lossy** [fast reading](#fast-reading-a-switch-off-by-default): 1: a chunk's dense GEMMs, experts, attention and indexer scores in FP16. Its parts: `M5N_PF_MOEH` (2; 1: the first half2 expert kernel, 0: FP32), `M5N_PF_ATTNH`, `M5N_PF_IDXH` (1; 0: FP32) |
+| `M5N_PF_HALF` | 1 (`run_server.sh`), 0 (test program) | [the prompt read](#reading-in-fp16-the-default-or-fp32-a-switch): 1: a chunk's dense products and experts in FP16 with short sums; 0: FP32. Parts of the FP16 read: `M5N_PF_MOEH` (2; 1: the first half2 expert kernel, 0: FP32), `M5N_PF_ATTNH`, `M5N_PF_IDXH` (1; 0: FP32; only without the tiled attention and indexer) |
+| `M5N_HG`, `M5N_DNR`, `M5N_UP64`, `M5N_RSPLIT` | 2, 1, 1, 1 | the FP16 read: the dense products (2: `k_hgc`, FP16 sums of 128 columns; 3: added up in FP32; 0: cuBLAS Hgemm, one chain); the experts' DOWN by row pairs (0: column pairs); their UP in tiles of 64 picks (0: 32, the same bits); the router's and latents' products split between the cards (2: the FP32 read too, other last bits: cuBLAS takes another kernel for 2,048 tokens or fewer, `bench/mb_pol.cu`; 0: neither) |
+| `M5N_RT_KEEP`, `M5N_RUN_COPY`, `M5N_NQ` | 1, 1, 112 | both reads, the same bits: a group's first picks computed once; neighbouring expert halves in one copy; the indexer's queries a step |
 | `M5N_LM`, `M5N_LM_PF`, `M5N_LM_EVEN` | 6, 1, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits; 9 reads another 1 % faster, but a stopped read ends only at a group's end); the next block's experts copied while the group's other chunks run (0: off); the last two groups share the rest evenly (0: off) |
 | `M5N_LM_PIPE` | 4 | groups of this many chunks or more read in four alternating stages a block, one chunk's exchange behind the next chunk's work (0: off); the same bits |
 | `M5N_POOL` | 1 | card 1's work on one thread bound to its NUMA node once (0: a new thread a token, as before; writing 1–9 % slower, the same logits) |
@@ -377,7 +393,7 @@ raises `min_perf_pct` to 100 while a card works and puts the floor back after 60
 `src/m5n.cu` (loader, both cards, the token / chunk / window paths, serving), `src/m5n_kern.cuh` (one-token kernels),
 `src/m5n_pf.cuh` (chunk kernels), `src/m5n_win.cuh` (window and MTP kernels), `src/m5n_power.hpp` (read power, from
 `engine-q4e`), `src/gguf_min.*` and `src/q4e_serve.*` (from `engine-q4e`), `serve/` (server, tokenizer, picture encoder `m5n_vis.cpp`, tests; `test_lm.py`: a long document twice, the second going back to a snapshot), `tools/`
-(reference, comparison, sweeps; `nll.py`: how well two ways to read predict real texts, the table in [Fast reading](#fast-reading-a-switch-off-by-default); `trace_gaps.py` and `trace_tokens.py` read `nvprof --print-gpu-trace --csv` files: a chunk
+(reference, comparison, sweeps; `nll.py`: how well two ways to read predict real texts, the table in [Reading in FP16 or FP32](#reading-in-fp16-the-default-or-fp32-a-switch); `trace_gaps.py` and `trace_tokens.py` read `nvprof --print-gpu-trace --csv` files: a chunk
 read's idle gaps, the last tokens' timeline; `trace_timeline.py` and `trace_idle.py` the same for writing: each card's busy
 and idle time a token, each kernel's time alone on the card, and the idle gaps by the kernels around them; `sim_cache*.py`
 replay a pick trace through cache policies;
@@ -386,4 +402,5 @@ replay a pick trace through cache policies;
 emulation for every dense shape, and their time against BF16), `bench/mb_mvs.cu`, `bench/mb_rt.cu` and `bench/mb_up.cu` (writing's
 dense, router and expert kernels: the same bits, their time), `bench/mb_moeh.cu`, `bench/mb_attn.cu` and `bench/mb_gdp.cu` (a chunk's
 experts and attention in half2, GDP's steps: error and time), `bench/mb_dnc.cu` (writing since 22 Dec evening: an expert's DOWN by columns), `bench/mb_dn0.cu`, `bench/mb_attn_t5.cu` and `bench/mb_idx_t5.cu` (reading since
-22 Dec afternoon: the experts without their zeros, attention and indexer as tiled products).
+22 Dec afternoon: the experts without their zeros, attention and indexer as tiled products), `bench/mb_hgc.cu` and `bench/mb_dnr.cu` (the FP16 read since 22 Dec, late evening:
+dense products with short sums, experts by row pairs), `bench/mb_pol.cu` (when cuBLAS changes its kernel with the number of tokens).

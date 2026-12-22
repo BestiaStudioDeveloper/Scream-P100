@@ -104,6 +104,17 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano reads at 1,490 tok/s, in FP16 by default.** At 125 W, from empty expert slots: 33,577 tokens 1,440 -> 1,490 tok/s, 4,198 tokens 1,070 -> 1,100, a
+  223,936-token document 173 -> 168 s, a 459,080-token one 6.8 -> 6.6 min, with half the deviation from FP32 of this afternoon's opt-in FP16 read. FP32 is now the switch (`M5N_PF_HALF=0`), with the bits it had
+  (4,198 tokens 780 -> 810 tok/s, 33,577 tokens 980 -> 990).
+    - **Short sums.** cuBLAS's Hgemm adds thousands of products in one FP16 chain: 0.8-1.4 % error on a chunk's big products. Our tile kernel (`k_hgc`) starts a new sum every 128 columns and adds the
+      parts at the end: 0.12 %, for 10 % more time. Per matrix nothing stood out: with all dense products in FP32 and only the half sums the cards exchange rounded, the top token is still the same at 99.5 %.
+    - **Less work.** The experts' DOWN pairs two output rows instead of two hidden units, so it skips every unit relu² left at 0 (54 % of them for four picks, 29 % before): 3.6 -> 3.1 ms. UP takes 64 picks a
+      tile (the same bits). The cards share the router's and the latents' products; a group's first picks are computed once; the indexer's lists 112 queries at a time. What did not help: a second
+      FP16 level in the experts' UP (3.7 -> 5.3 ms), reading GDP's rows two tokens ahead, groups of 9 chunks (the same 1,487 tok/s over all runs), FP16 attention (it waits for the card's memory).
+    - **Quality.** Seven real texts, 57,337 positions: 0.0000 ± 0.0002 nats against FP32, the same top token at 99.2 % (98.3 % before). Four documents with 240 hidden passwords each, all asked for in one read: FP32
+      finds 939 of 960, FP16 939, mostly missing the same ones. Asked one by one, 120 of 120 words are found, "falcon" among them, which the earlier FP16 read misread. Single near ties do flip (once FP32 alone was right, once FP16), ten times more than FP32 moves when only its chunk size changes, so a
+      reply that has to be the same to the bit still wants FP32.
 - **22 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 101 tok/s, the same bits.** Code, 1,024 tokens at 125 W: 94.9 -> 100.9 tok/s, the two builds in turn, every token the same.
   Through the server four whole replies (a file rewritten, a quote, a story, new code) are the same to the last character and 2-7 % faster.
     - **By columns.** relu² leaves ~14 % of an expert's hidden units above 0. Its DOWN half now lies by columns in RAM and VRAM (the same bytes, turned at load), and a written

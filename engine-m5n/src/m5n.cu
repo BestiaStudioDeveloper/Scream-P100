@@ -212,7 +212,7 @@ struct Lru {   // from hy4: the slots of one card, the same decisions on both ca
 };
 
 struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK tokens; 0: no chunked read)
-    int TC = 0, nstg = 32, nq = 32;
+    int TC = 0, nstg = 32, nq = std::getenv("M5N_NQ") ? std::max(8, atoi(std::getenv("M5N_NQ"))) : 112;
     int TCm = 0;                 // the biggest chunk (TC: the one the buffers are laid out for now)
     bool pool = false;           // 22 Dec (M5N_PF_POOL): the big buffers lie in the last `held` expert slots, only while a prompt is read
     int held = 0;
@@ -230,6 +230,7 @@ struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK toke
     const uint8_t** h_base = nullptr;
     PfTile *d_tup = nullptr, *d_tdn = nullptr, *h_tup = nullptr, *h_tdn = nullptr;   // the experts' tiles (8 / 4 picks)
     cudaEvent_t ev_x[2]{}, ev_sel{}, ev_cp[2]{}, ev_use[2]{}, ev_l{};
+    cudaEvent_t ev_rf{}, ev_rh{}, ev_rx{};   // M5N_RSPLIT: this card's picks and latents free again, its half computed, its half copied over
     cudaStream_t cps{};          // 21 Dec: the sliced exchange's peer copies (gemm_xchg)
     cudaEvent_t ev_s[8]{};       // a GEMM slice done
     cudaEvent_t ev_cd{};         // this card's copies on cps done (part_free)
@@ -1693,11 +1694,14 @@ struct Engine {
 
     // ================================================================== phase 3 (19 Dec): the prompt read in chunks (Pf, m5n_pf.cuh)
     // Y[T][rows] (beta 0: =, 1: +=) = X[T][cols] (row stride ldx) . W^T through cuBLAS, W's BF16 rows widened to f32 in P.w32 first
-    // 21 Dec (night), fast reading (M5N_PF_HALF=1; 0 = off: the FP32 path): the chunk's dense GEMMs as cuBLAS Hgemm (f16 weights,
+    // 21 Dec (night), fast reading (M5N_PF_HALF=1; 0 = off: the FP32 path): the chunk's dense GEMMs in f16 (k_hgc, short sums; M5N_HG=0: cuBLAS Hgemm; f16 weights,
     // inputs, products and sums: the P100's double rate). fp32: this GEMM stays FP32 (the router and the indexer's query, whose picks
     // decide what is read). hgemm16: Y16[T][rows] = X . W^T in f16; with peer, in token slices as gemm_xchg's, each copied into the
     // other card's peer rows on P.cps while the next one computes (f16 sums cross as f16: half the bytes, nothing more rounded)
     int pf_half = 0;
+    int hg = 2;        // M5N_HG: the fast read's dense GEMMs: 2 k_hgc (f16 sums of 128 columns, added up in f16), 3 k_hgc (added up in f32), 0 cuBLAS Hgemm (one f16 chain)
+    int up64 = 1;      // M5N_UP64: its experts' UP in tiles of 64 picks (k_moe_up64, the same bits); 0 tiles of 32
+    int dnr = 1;       // M5N_DNR: its experts' DOWN by row pairs (k_moe_dnr: skips single zero columns, sums of 512 columns); 0 k_moe_dnh0c
     int h_slice = 1024;   // the fewest tokens an f16 slice of an exchange has (nothing to keep bit for bit here)
     int pf_attnh = 1;  // M5N_PF_ATTNH: with M5N_PF_HALF, the chunk's attention through k_attn_H (0: k_attn_T4, f32)
     int pf_idxh = 1;   // M5N_PF_IDXH: ... its indexer scores through k_idx_score_H (0: T3, f32)
@@ -1725,7 +1729,9 @@ struct Engine {
         const int c = K.c, o = 1 - c;
         const size_t n = (size_t) W.rows * W.cols;
         const unsigned gb = (unsigned) std::min<size_t>((n + 255) / 256, 4096);
-        if (W.q) k_q8_f16<<<gb, 256, 0, K.st>>>(W.q, W.s, n, h_w16[c]);
+        const int own = hg >= 2 && W.q && W.cols % 32 == 0 ? hg : 0;
+        if (own) {}   // (k_hgc reads the Q8_0 rows itself)
+        else if (W.q) k_q8_f16<<<gb, 256, 0, K.st>>>(W.q, W.s, n, h_w16[c]);
         else k_bf16_f16<<<gb, 256, 0, K.st>>>(W.d, n, h_w16[c]);
         k_rows_f16<<<4096, 256, 0, K.st>>>(X, ldx, W.cols, T, h_x16[c]);
         const __half one = __float2half(1.f), zero = __float2half(0.f);
@@ -1733,7 +1739,12 @@ struct Engine {
         for (int s = 0; s < S; ++s) {
             const int t0 = s * ts, tn = std::min(ts, T - t0);
             if (tn <= 0) break;
-            if (cublasHgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, W.rows, tn, W.cols, &one, h_w16[c], W.cols, h_x16[c] + (size_t) t0 * W.cols, W.cols,
+            const __half* xt = h_x16[c] + (size_t) t0 * W.cols;
+            __half* yt = Y16 + (size_t) t0 * W.rows;
+            const dim3 g128((tn + 127) / 128, (W.rows + 127) / 128);
+            if (own == 2) k_hgc<4, 1><<<g128, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, xt, tn, yt, W.rows);
+            else if (own == 3) k_hgc<4, 2><<<g128, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, xt, tn, yt, W.rows);
+            else if (cublasHgemm(P.cb, CUBLAS_OP_T, CUBLAS_OP_N, W.rows, tn, W.cols, &one, h_w16[c], W.cols, h_x16[c] + (size_t) t0 * W.cols, W.cols,
                             &zero, Y16 + (size_t) t0 * W.rows, W.rows) != CUBLAS_STATUS_SUCCESS)
                 throw std::runtime_error("m5n: cublasHgemm failed");
             if (!peer) continue;
@@ -1765,6 +1776,13 @@ struct Engine {
         const size_t n = (size_t) W.rows * W.cols;
         if (pf_half && !fp32) {
             half_alloc(K);
+            if (hg >= 2 && W.q && W.cols % 32 == 0 && beta == 0.f && ldy % 4 == 0) {   // straight into the f32 rows
+                k_rows_f16<<<4096, 256, 0, K.st>>>(X, ldx, W.cols, T, h_x16[K.c]);
+                const dim3 g((T + 127) / 128, (W.rows + 127) / 128);
+                if (hg == 2) k_hgc<4, 1, float><<<g, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, h_x16[K.c], T, Y, ldy);
+                else k_hgc<4, 2, float><<<g, 256, 0, K.st>>>(W.q, W.s, W.rows, W.cols, h_x16[K.c], T, Y, ldy);
+                return;
+            }
             hgemm16(K, W, X, ldx, T, h_y16[K.c]);
             k_f16_acc<<<4096, 256, 0, K.st>>>(h_y16[K.c], W.rows, T, Y, ldy, beta);
             return;
@@ -1984,7 +2002,7 @@ struct Engine {
         CK(cudaMemcpyAsync(P.d_ofs, P.h_ofs, (size_t) (nu + 1) * 4, cudaMemcpyHostToDevice, K.st));
         CK(cudaMemcpyAsync(P.d_rows, P.h_rows, (size_t) np * 4, cudaMemcpyHostToDevice, K.st));
         // tiles of 8 picks (up) and 4 (down) of each used expert, group by group
-        std::vector<int> gtu(groups.size() + 1), gtd(groups.size() + 1);
+        std::vector<int> gtu(groups.size() + 1), gtd(groups.size() + 1), gtn(groups.size() + 1);
         int ntu = 0, ntd = 0;
         for (size_t gi = 0; gi < groups.size(); ++gi) {
             gtu[gi] = ntu, gtd[gi] = ntd;
@@ -1994,8 +2012,17 @@ struct Engine {
                     const int tu = pf_gemm ? GBM : pf_up;
                     for (int f = 0; f < cn; f += tu) P.h_tup[ntu++] = PfTile{u, o + f, std::min(tu, cn - f), 0};
                 }
-                for (int f = 0; f < cn; f += pf_dn) P.h_tdn[ntd++] = PfTile{u, o + f, std::min(pf_dn, cn - f), 0};
+                if (!pf_gemm)
+                    for (int f = 0; f < cn; f += pf_dn) P.h_tdn[ntd++] = PfTile{u, o + f, std::min(pf_dn, cn - f), 0};
+                else   // the fast read's UP: tiles of 64 picks first (k_moe_up64), what is left of an expert (32 or fewer) after them
+                    for (int f = 0; f < cn && cn - f > G2M; f += G2W) P.h_tdn[ntd++] = PfTile{u, o + f, std::min(G2W, cn - f), 0};
             }
+            gtn[gi] = ntd;
+            if (pf_gemm)
+                for (const int u : groups[gi].us) {
+                    const int o = P.h_ofs[u], cn = P.h_ofs[u + 1] - o, r = cn % G2W;
+                    if (r > 0 && r <= G2M) P.h_tdn[ntd++] = PfTile{u, o + cn - r, r, 0};
+                }
         }
         gtu[groups.size()] = ntu, gtd[groups.size()] = ntd;
         CK(cudaMemcpyAsync(P.d_tup, P.h_tup, (size_t) ntu * sizeof(PfTile), cudaMemcpyHostToDevice, K.st));
@@ -2017,8 +2044,13 @@ struct Engine {
             CK(cudaStreamWaitEvent(K.st, P.ev_cp[half], 0));
             const int nup = gtu[gi + 1] - gtu[gi], ndn = gtd[gi + 1] - gtd[gi];
             if (mh && pf_moeh == 2 && nup > 0) {
-                k_moe_half2<true><<<dim3(nup, FEC / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], h_x16[K.c], nullptr, P.eh);
-                if (pf_zero && g_dnc) k_moe_dnh0c<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+                if (up64) {
+                    const int nw = gtn[gi] - gtd[gi], nn = gtd[gi + 1] - gtn[gi];
+                    if (nw > 0) k_moe_up64<<<dim3(nw, FEC / G2N), 256, 0, K.st>>>(E, P.d_tdn, gtd[gi], h_x16[K.c], P.eh);
+                    if (nn > 0) k_moe_half2<true><<<dim3(nn, FEC / G2N), 128, 0, K.st>>>(E, P.d_tdn, gtn[gi], h_x16[K.c], nullptr, P.eh);
+                } else k_moe_half2<true><<<dim3(nup, FEC / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], h_x16[K.c], nullptr, P.eh);
+                if (dnr && pf_zero && g_dnc) k_moe_dnr<16><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+                else if (pf_zero && g_dnc) k_moe_dnh0c<0><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
                 else if (pf_zero) k_moe_dnh0<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
                 else rows_only("M5N_PF_ZERO=0"), k_moe_half2<false><<<dim3(nup, LAT / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
             } else if (mh && nup > 0) {
@@ -2090,19 +2122,71 @@ struct Engine {
         } else
             k_gdp_conv_T<<<(GCH_C + 255) / 256, 256, 0, K.st>>>(P.gy, b.conv_w, b.conv_st, P.gc, T);
     }
+    // 22 Dec (evening), the same bits: the router's picks and the latents are the same on both cards, so each computes them for half the
+    // chunk's tokens and copies its rows over while the mixer runs (M5N_RSPLIT); chunk 0's picks are lm_prefetch's (M5N_RT_KEEP).
+    // cuBLAS takes another kernel for these two products of 2,048 tokens or fewer (other last bits, 1e-6): M5N_RSPLIT=1 splits the fast read
+    // only, the FP32 read keeps its bits; 2: both; 0: neither
+    int rsplit = 1, rt_keep = 1;
+    bool rsplit_on(int T) const { return (rsplit > 1 || (rsplit && pf_half)) && T >= 2048 && read_topk >= TK && read_res < 0; }
+    struct RtKept { int mi = -1, T = 0; const float *xr = nullptr, *wsel = nullptr; const int *sel = nullptr, *h_sel = nullptr; } rtk[NC];
+    void chunk_picks(Card& K, Block& b, int T, bool& split, bool& kept) {
+        Pf& P = K.pf;
+        const int c = K.c, o = 1 - c;
+        const bool lossy = read_topk < TK || read_res >= 0;
+        RtKept& R = rtk[c];
+        kept = rt_keep && !lossy && R.mi == b.mi && R.xr == P.xr && R.T == T;
+        split = rsplit_on(T);
+        R.mi = -1;
+        if (split) CK(cudaEventRecord(P.ev_rf, K.st));   // every read of the last chunk's picks and latents is queued before this
+        const int m = (T / 2 + 127) / 128 * 128, ra = split && c ? m : 0, rb = split && !c ? m : T, n = rb - ra;
+        if (kept) {
+            if (R.sel != P.sel) {
+                CK(cudaMemcpyAsync(P.sel, R.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToDevice, K.st));
+                CK(cudaMemcpyAsync(P.wsel, R.wsel, (size_t) T * TK * 4, cudaMemcpyDeviceToDevice, K.st));
+                std::memcpy(P.h_sel, R.h_sel, (size_t) T * TK * 4);
+            }
+            CK(cudaEventRecord(P.ev_sel, K.st));
+        } else {
+            const float* x = P.xr + (size_t) ra * N;
+            float* rl = P.rl + (size_t) ra * NE;
+            if (b.router16.d) gemm(K, b.router16, x, N, n, rl, NE, 0.f, true);
+            else gemm_f32(K, b.router, NE, N, x, N, n, rl, NE);
+            k_router_T<<<n, NE, 0, K.st>>>(rl, b.rbias, M.wscale, P.sel + (size_t) ra * TK, P.wsel + (size_t) ra * TK);
+            if (!split) {
+                CK(cudaMemcpyAsync(P.h_sel, P.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaEventRecord(P.ev_sel, K.st));
+            }
+        }
+        gemm(K, b.ldown, P.xr + (size_t) ra * N, N, n, P.lat + (size_t) ra * LAT, LAT);
+        if (!split) return;
+        Pf& O = M.cards[o].pf;
+        CK(cudaEventRecord(P.ev_rh, K.st));
+        bar.wait(NC);
+        CK(cudaStreamWaitEvent(P.cps, P.ev_rh, 0));
+        CK(cudaStreamWaitEvent(P.cps, O.ev_rf, 0));
+        if (!kept) {
+            CK(cudaMemcpyPeerAsync(O.sel + (size_t) ra * TK, o, P.sel + (size_t) ra * TK, c, (size_t) n * TK * 4, P.cps));
+            CK(cudaMemcpyPeerAsync(O.wsel + (size_t) ra * TK, o, P.wsel + (size_t) ra * TK, c, (size_t) n * TK * 4, P.cps));
+        }
+        CK(cudaMemcpyPeerAsync(O.lat + (size_t) ra * LAT, o, P.lat + (size_t) ra * LAT, c, (size_t) n * LAT * 4, P.cps));
+        CK(cudaEventRecord(P.ev_rx, P.cps));
+    }
+    void chunk_picks_meet(Card& K, int T, bool split, bool kept) {   // the other card's rows are here
+        if (!split) return;
+        Pf& P = K.pf;
+        bar.wait(NC);
+        CK(cudaStreamWaitEvent(K.st, M.cards[1 - K.c].pf.ev_rx, 0));
+        if (kept) return;
+        CK(cudaMemcpyAsync(P.h_sel, P.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToHost, K.st));
+        CK(cudaEventRecord(P.ev_sel, K.st));
+    }
     // a chunk's router and mixer of block b up to the mixer's last GEMM: that matrix lw, its input lx, its row stride lld
     void chunk_mixer(Card& K, Block& b, int p0, int T, const Mat16*& lw, const float*& lx, int& lld) {
         Pf& P = K.pf;
         const int c = K.c;
         const float eps = M.eps_rms;
-        if (b.moe) {
-            if (b.router16.d) gemm(K, b.router16, P.xr, N, T, P.rl, NE, 0.f, true);
-            else gemm_f32(K, b.router, NE, N, P.xr, N, T, P.rl, NE);
-            k_router_T<<<T, NE, 0, K.st>>>(P.rl, b.rbias, M.wscale, P.sel, P.wsel);
-            CK(cudaMemcpyAsync(P.h_sel, P.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToHost, K.st));
-            CK(cudaEventRecord(P.ev_sel, K.st));
-            gemm(K, b.ldown, P.xr, N, T, P.lat, LAT);
-        }
+        bool rsp = false, rkp = false;
+        if (b.moe) chunk_picks(K, b, T, rsp, rkp);
         if (b.kind == K_GDP) {
             gemm(K, b.gw, P.xa, N, T, P.gy, GROWS_C);
             gdp_conv(K, b, T);
@@ -2167,6 +2251,7 @@ struct Engine {
                 k_attn_T<<<dim3(QHC, T), 256, 0, K.st>>>(P.ay, b.K, b.V, P.list, p0, 1.f / 16.f, P.ao);
             lw = &b.awo, lx = P.ao, lld = QHC * HD;
         }
+        if (b.moe) chunk_picks_meet(K, T, rsp, rkp);
     }
     // 22 Dec, M5N_LM_TAIL: the last block over a chunk whose output nobody reads (every chunk but the one with the prompt's last token):
     // only what later tokens need of it, its GDP / conv state or its K/V and indexer rows. The same kernels on the same rows: the same bits
@@ -2263,11 +2348,12 @@ struct Engine {
     int lm_take(int rem) const { return lm_even && rem > lm && rem < 2 * lm ? (rem + 1) / 2 : std::min(rem, lm); }
     int lm = 6;   // M5N_LM: the most chunks a group (1: chunk by chunk as before; 20 Dec cold reads at 125 W, chunks of 2048: 4k 551 -> 717, 33k 532 -> 642;
                   // 4 until 21 Dec night: 33k 725 -> 746 tok/s, fast reading 1,083 -> 1,125; 9: 750 and 1,142, but a stopped read ends only at a group's end;
-                  // 22 Dec, chunks of 4096, 33k: 3 chunks 922 tok/s, 4 940, 6 980, 8 980 (M5N_PF_HALF 1,333, 1,383, 1,445, 1,445))
+                  // 22 Dec, chunks of 4096, 33k: 3 chunks 922 tok/s, 4 940, 6 980, 8 980 (M5N_PF_HALF 1,333, 1,383, 1,445, 1,445; that evening 6 and 9 chunks 1,487 both))
     // M5N_LM_PF (default on): after chunk 0 of a group runs block il, block il + 1's router input for chunk 0 is ready (the
     // shortcut read xr): its picks' halves not in VRAM go into the coldest slots on the copy stream while the group's other
     // chunks run block il; block il + 1's expert reads wait for them (lmpf_ev). Only where the halves are read from: the same bits.
     int lm_pf = 1;
+    int run_copy = 1;   // M5N_RUN_COPY: halves next to each other in RAM and in their slots cross in one copy
     int lmpf_mi[NC] = {-1, -1};
     std::vector<int> lmpf_slots[NC];
     cudaEvent_t lmpf_ev[NC] = {}, lmpf_go[NC] = {};
@@ -2281,8 +2367,13 @@ struct Engine {
             CK(cudaEventCreateWithFlags(&lmpf_go[c], cudaEventDisableTiming));
             CK(cudaStreamCreateWithFlags(&lmpf_st[c], cudaStreamNonBlocking));
         }
-        if (b.router16.d) gemm(K, b.router16, P.xr, N, T, P.rl, NE, 0.f, true);
-        else gemm_f32(K, b.router, NE, N, P.xr, N, T, P.rl, NE);
+        const bool two = rsplit_on(T);   // (cuBLAS's bits depend on the number of tokens: chunk_picks' halves)
+        const int m = two ? (T / 2 + 127) / 128 * 128 : T;
+        for (int t0 = 0; t0 < T; t0 += m) {
+            const int n = std::min(m, T - t0);
+            if (b.router16.d) gemm(K, b.router16, P.xr + (size_t) t0 * N, N, n, P.rl + (size_t) t0 * NE, NE, 0.f, true);
+            else gemm_f32(K, b.router, NE, N, P.xr + (size_t) t0 * N, N, n, P.rl + (size_t) t0 * NE, NE);
+        }
         k_router_T<<<T, NE, 0, K.st>>>(P.rl, b.rbias, M.wscale, P.sel, P.wsel);
         CK(cudaMemcpyAsync(P.h_sel, P.sel, (size_t) T * TK * 4, cudaMemcpyDeviceToHost, K.st));
         CK(cudaEventRecord(lmpf_go[c], K.st));   // (also: every read of block il's halves so far is queued before this)
@@ -2305,6 +2396,11 @@ struct Engine {
         }
         CK(cudaStreamWaitEvent(lmpf_st[c], lmpf_go[c], 0));
         auto it = U.lru.begin();
+        int rs = -1, rk = 0, rn = 0;   // a run of neighbours, in VRAM and in RAM: one copy
+        const auto flush = [&] {
+            if (rn) CK(cudaMemcpyAsync(K.pool + (size_t) rs * HALF_EXP, K.hexp + (size_t) rk * HALF_EXP, (size_t) rn * HALF_EXP, cudaMemcpyHostToDevice, lmpf_st[c]));
+            rn = 0;
+        };
         for (const int e : miss) {
             while (it != U.lru.end() && keep[(size_t) *it]) ++it;
             if (it == U.lru.end()) break;
@@ -2317,8 +2413,10 @@ struct Engine {
             U.lru.erase(U.it[(size_t) s]);
             U.it[(size_t) s] = U.lru.insert(U.lru.end(), s);
             lmpf_slots[c].push_back(s);
-            CK(cudaMemcpyAsync(K.pool + (size_t) s * HALF_EXP, K.hexp + (size_t) key * HALF_EXP, HALF_EXP, cudaMemcpyHostToDevice, lmpf_st[c]));
+            if (!(run_copy && rn && s == rs + rn && key == rk + rn)) flush(), rs = s, rk = key;
+            ++rn;
         }
+        flush();
         CK(cudaEventRecord(lmpf_ev[c], lmpf_st[c]));
         lmpf_mi[c] = b.mi;
     }
@@ -2553,7 +2651,8 @@ struct Engine {
             }
             chunk_start(K, hembG + (size_t) j * P.TC * N, Ts[j], st[j], xa[j], xr[j]);
         }
-        if (lm_pf && nk > 1 && K.B[0].moe) lm_prefetch(K, 0, Ts[0]);   // (block 0: chunk 0's read xr is P.xr)
+        rtk[c].mi = -1;
+        if (lm_pf && nk > 1 && K.B[0].moe) lm_prefetch(K, 0, Ts[0]), rtk[c] = {K.B[0].mi, Ts[0], P.xr, P.wsel, P.sel, P.h_sel};   // (block 0: chunk 0's read xr is P.xr)
         const auto tail = [&](int il, int j) { return lm_tail && il == M.nb - 1 && !(head && j == nk - 1); };
         const auto pf_next = [&](int il) { return lm_pf && nk > 1 && il + 1 < M.nb && K.B[il + 1].moe && (head || !lm_tail || il + 1 < M.nb - 1); };
         if (pipe) {
@@ -2587,6 +2686,7 @@ struct Engine {
                     swp();
                     lm_prefetch(K, il + 1, Ts[0]);
                     swp();
+                    rtk[c] = {K.B[il + 1].mi, Ts[0], P.xr, Q.wsel, Q.sel, Q.h_sel};
                 }
                 if (j == nk - 1 && c == 0 && layer_done) layer_done(il, nk);
             };
@@ -2633,6 +2733,38 @@ struct Engine {
             for (int t = 0; t < Ts[j]; ++t) emb_row(toks[i + t], p0 + i + t, hembG + ((size_t) j * TC + t) * N);
         g_pool.both([&](int c) { group(c, p0, Ts, nk, head, layer_done, gs); });
         return head ? (am[0][0] >= am[1][0] ? f2i(am[0][1]) : f2i(am[1][1])) : -1;
+    }
+    // tokens t0 .. t0 + n of the last chunk: rec[3 t] = -log p of next[t], the top token, the next token (the test CLI's M5N_NLL; the head in
+    // f32 by slices of rows, the scratch of the chunk's own GEMMs)
+    void chunk_nll(int t0, int n, const int* next, float* rec) {
+        static NllRec h[NC][1024];
+        constexpr int R = 8192;
+        for (int at = 0; at < n; at += 1024) {
+            const int tn = std::min(1024, n - at);
+            g_pool.both([&](int c) {
+                Card& K = M.cards[c];
+                static NllRec* d[NC] = {};
+                static int* dn[NC] = {};
+                if (!d[c]) { CK(cudaMalloc((void**) &d[c], sizeof(NllRec) * 1024)); CK(cudaMalloc((void**) &dn[c], 4096)); }
+                CK(cudaMemcpy(dn[c], next + at, (size_t) tn * 4, cudaMemcpyHostToDevice));
+                const float one = 1.f, zero = 0.f;
+                for (int r = 0; r < VH; r += R) {
+                    const size_t nw = (size_t) R * N, o = (size_t) r * N;
+                    if (K.out.q) k_q8_f32<<<4096, 256, 0, K.st>>>(K.out.q + o, K.out.s + o / 32, nw, K.pf.w32);
+                    else k_bf16_f32<<<4096, 256, 0, K.st>>>(K.out.d + o, nw, K.pf.w32);
+                    if (const cublasStatus_t cs = cublasSgemm(K.pf.cb, CUBLAS_OP_T, CUBLAS_OP_N, R, tn, N, &one, K.pf.w32, N, K.pf.xa + (size_t) (t0 + at) * N, N, &zero, K.pf.sh, R);
+                        cs != CUBLAS_STATUS_SUCCESS) sgemm_failed(cs, __LINE__);
+                    k_nll<<<tn, 256, 0, K.st>>>(K.pf.sh, R, VH * c + r, dn[c], d[c], r == 0);
+                }
+                CK(cudaMemcpyAsync(h[c], d[c], sizeof(NllRec) * tn, cudaMemcpyDeviceToHost, K.st));
+                CK(cudaStreamSynchronize(K.st));
+            });
+            for (int t = 0; t < tn; ++t) {
+                const NllRec &a = h[0][t], &b = h[1][t];
+                float* q = rec + 3 * (at + t);
+                q[0] = (float) (std::log(a.z + b.z) - (double) (a.pad ? a.ln : b.ln)), q[1] = (float) (a.mx >= b.mx ? a.top : b.top), q[2] = (float) next[at + t];
+            }
+        }
     }
     // a chunk's token t's logits (both halves into hlog; the test CLI's prompt logits)
     void chunk_logits(int t) {
@@ -3139,6 +3271,7 @@ static void alloc_pf(Model& M, int c, int TC) {
         CK(cudaEventRecord(P.ev_use[i], K.st));
     }
     CK(cudaEventCreateWithFlags(&P.ev_sel, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&P.ev_rf, &P.ev_rh, &P.ev_rx}) CK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     CK(cudaEventCreateWithFlags(&P.ev_l, cudaEventDisableTiming));
     CK(cudaStreamCreateWithFlags(&P.cps, cudaStreamNonBlocking));
     for (auto& e : P.ev_s) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -3305,6 +3438,12 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
     if (const char* v = env("M5N_PF_HALF")) E.pf_half = atoi(v);
+    if (const char* v = env("M5N_HG")) E.hg = atoi(v);
+    if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
+    if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);
+    if (const char* v = env("M5N_DNR")) E.dnr = atoi(v);
+    if (const char* v = env("M5N_RSPLIT")) E.rsplit = atoi(v);
+    if (const char* v = env("M5N_RT_KEEP")) E.rt_keep = atoi(v);
     if (const char* v = env("M5N_PF_MOEH")) E.pf_moeh = atoi(v);
     if (const char* v = env("M5N_PF_ATTNH")) E.pf_attnh = atoi(v);
     if (const char* v = env("M5N_PF_IDXH")) E.pf_idxh = atoi(v);
@@ -3830,6 +3969,12 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
     if (const char* v = env("M5N_PF_HALF")) E.pf_half = atoi(v);
+    if (const char* v = env("M5N_HG")) E.hg = atoi(v);
+    if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
+    if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);
+    if (const char* v = env("M5N_DNR")) E.dnr = atoi(v);
+    if (const char* v = env("M5N_RSPLIT")) E.rsplit = atoi(v);
+    if (const char* v = env("M5N_RT_KEEP")) E.rt_keep = atoi(v);
     if (const char* v = env("M5N_PF_MOEH")) E.pf_moeh = atoi(v);
     if (const char* v = env("M5N_PF_ATTNH")) E.pf_attnh = atoi(v);
     if (const char* v = env("M5N_PF_IDXH")) E.pf_idxh = atoi(v);
@@ -3967,6 +4112,12 @@ int main(int argc, char** argv) {
                     else if (k == "kt") E.read_topk = std::min(TK, std::max(1, atoi(v.c_str())));
                     else if (k == "rr") E.read_res = atoi(v.c_str());
                     else if (k == "ph") E.pf_half = atoi(v.c_str());
+                    else if (k == "hg") E.hg = atoi(v.c_str());
+                    else if (k == "u6") E.up64 = atoi(v.c_str());
+                    else if (k == "rc") E.run_copy = atoi(v.c_str());
+                    else if (k == "dr") E.dnr = atoi(v.c_str());
+                    else if (k == "rq") E.rsplit = atoi(v.c_str());
+                    else if (k == "rk") E.rt_keep = atoi(v.c_str());
                     else if (k == "mh") E.pf_moeh = atoi(v.c_str());
                     else if (k == "ah") E.pf_attnh = atoi(v.c_str());
                     else if (k == "ih") E.pf_idxh = atoi(v.c_str());
@@ -3995,6 +4146,7 @@ int main(int argc, char** argv) {
         // M5N_NLL=1 (with --dump and M5N_LM=1): nll.bin, 3 floats a prompt position (-log p of the text's next token, the top token, the
         // next token): how well a read predicts a real text
         FILE* fnll = dump.empty() || !env("M5N_NLL") ? nullptr : std::fopen((dump + "/nll" + suf + ".bin").c_str(), "wb");
+        const int nll_from = env("M5N_NLL_FROM") ? atoi(env("M5N_NLL_FROM")) : 0;   // only the positions from here on
         E.mtp_n = 0, nd = 0;
         std::vector<int> outt;
         const int total = (int) toks.size() + gen;
@@ -4030,20 +4182,11 @@ int main(int argc, char** argv) {
                 const int T = chunk_len((int) toks.size() - i, chunk);
                 const bool lastc = i + T == (int) toks.size();
                 const int nx = E.run_chunk(toks.data() + i, i, T, lastc);
-                if (fnll)
-                    for (int t = 0; t < T && i + t + 1 < (int) toks.size(); ++t) {
-                        E.chunk_logits(t);
-                        const float* l = E.hlog;
-                        int top = 0;
-                        for (int v = 1; v < VOCAB; ++v)
-                            if (l[v] > l[top]) top = v;
-                        double z = 0;
-                        for (int v = 0; v < VOCAB; ++v)
-                            if (l[v] > l[top] - 40.f) z += expf(l[v] - l[top]);
-                        const int nx1 = toks[(size_t) (i + t + 1)];
-                        const float rec[3] = {(float) (std::log(z) - (double) (l[nx1] - l[top])), (float) top, (float) nx1};
-                        std::fwrite(rec, 4, 3, fnll);
-                    }
+                if (const int t0 = std::max(0, nll_from - i), tn = std::min(T, (int) toks.size() - 1 - i) - t0; fnll && tn > 0) {
+                    std::vector<float> rec((size_t) tn * 3);
+                    E.chunk_nll(t0, tn, toks.data() + i + t0 + 1, rec.data());
+                    std::fwrite(rec.data(), 12, (size_t) tn, fnll);
+                }
                 if (flog && !fnll)
                     for (int t = 0; t < T; ++t)
                         if (last <= 0 || i + t >= (int) toks.size() - last) {

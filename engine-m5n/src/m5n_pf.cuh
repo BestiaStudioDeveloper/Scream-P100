@@ -2019,9 +2019,146 @@ __global__ void __launch_bounds__(IK3, 3) k_idx_score_H(const float* __restrict_
     }
 }
 
+// the loss of a read (the test CLI's M5N_NLL): per token over the vocabulary in row slices, sum exp(l), the top token and the next token's logit
+struct NllRec { double z; float mx; int top; float ln; int pad; };
+__global__ void __launch_bounds__(256) k_nll(const float* __restrict__ y, int R, int base, const int* __restrict__ next, NllRec* __restrict__ o, int first) {
+    __shared__ double z[256];
+    __shared__ float m[256];
+    __shared__ int a[256];
+    const int t = blockIdx.x, i = threadIdx.x;
+    double s = 0;
+    float mx = -1e30f;
+    int top = 0;
+    for (int r = i; r < R; r += 256) {
+        const float v = y[(size_t) t * R + r];
+        s += exp((double) v);
+        if (v > mx) mx = v, top = base + r;
+    }
+    z[i] = s, m[i] = mx, a[i] = top;
+    for (int k = 128; k > 0; k >>= 1) {
+        __syncthreads();
+        if (i < k) {
+            z[i] += z[i + k];
+            if (m[i + k] > m[i] || (m[i + k] == m[i] && a[i + k] < a[i])) m[i] = m[i + k], a[i] = a[i + k];
+        }
+    }
+    __syncthreads();
+    if (i == 0) {
+        NllRec q = o[t];
+        if (first) q.z = 0, q.mx = -1e30f, q.top = 0, q.ln = 0, q.pad = 0;
+        q.z += z[0];
+        if (m[0] > q.mx) q.mx = m[0], q.top = a[0];
+        const int n = next[t] - base;
+        if (n >= 0 && n < R) q.ln = y[(size_t) t * R + n], q.pad = 1;
+        o[t] = q;
+    }
+}
+// 22 Dec (evening), fast reading with shorter sums (M5N_HG): the dense GEMMs of a chunk without cuBLAS. An f16 sum over thousands of columns
+// rounds at the size of the whole sum; restarted every 64 columns it rounds at the size of a part
+__device__ __forceinline__ uint32_t h2_bits(__half2 h) { return *(uint32_t*) &h; }
+// Y16[T][rows] = X16[T][cols] . W^T, W in Q8_0 (q int8 [rows][cols], s f16 a 32 columns); the f16 chains restart every F steps of 32 columns,
+// what they held goes to a second level: f16 (LV 1) or f32 (LV 2)
+// 128 tokens x 128 rows a block, 256 threads: a thread decodes half a row's 32 columns and loads 16 columns of one token's x, then 8 tokens x
+// 8 rows of sums. Registers left for the second level (a tile of 256 rows has none)
+template <int F, int LV, class OUT = __half>
+__global__ void __launch_bounds__(256, 1) k_hgc(const int8_t* __restrict__ q, const uint16_t* __restrict__ sc, int rows, int cols, const __half* __restrict__ x, int T,
+                                                OUT* __restrict__ y, int ldy) {
+    __shared__ __align__(16) uint32_t xs[16][128 + 4];
+    __shared__ __align__(16) uint32_t ws[16][128 + 4];
+    const int tid = threadIdx.x, lane = tid & 31, pg = (tid >> 5) * 2 + (lane >> 4), rc = (lane & 15) * 8;   // tokens pg*8 .. +7, rows rc .. +7
+    const int t0 = blockIdx.x * 128, r0 = blockIdx.y * 128, NB = cols / 32, hf = tid >> 7, me = tid & 127;
+    const bool rk = r0 + me < rows, xo = t0 + me < T, act = t0 + pg * 8 < T;
+    const uint4* qr = (const uint4*) (q + (size_t) (r0 + me) * cols) + hf;
+    const uint16_t* sr = sc + (size_t) (r0 + me) * NB;
+    const uint4* xr = (const uint4*) (x + (size_t) (t0 + me) * cols) + 2 * hf;
+    uint4 qa = make_uint4(0, 0, 0, 0), xa = qa, xb = qa;
+    uint16_t sv = 0;
+    if (rk) qa = __ldg(qr), sv = __ldg(sr);
+    if (xo) xa = __ldg(xr), xb = __ldg(xr + 1);
+    __half2 acc[8][8], hi[8][8];
+    float su[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            acc[i][j] = as_h2(0u);
+            if (LV == 1) hi[i][j] = as_h2(0u);
+            if (LV == 2) su[i][j] = 0.f;
+        }
+    for (int s = 0; s < NB; ++s) {
+        __syncthreads();
+        {
+            const uint32_t w[4] = {qa.x, qa.y, qa.z, qa.w}, d = (uint32_t) sv | (uint32_t) sv << 16;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {   // a byte u = q + 128 as the f16 256 + u, then - 384: exact; times the scale: one rounding
+                const uint32_t u = w[j] ^ 0x80808080u;
+                const uint32_t a = 0x5C005C00u | (u & 0xffu) << 2 | (u & 0xff00u) << 10, b = 0x5C005C00u | ((u >> 14) & 0x3fcu) | ((u >> 6) & 0x3fc0000u);
+                ws[8 * hf + 2 * j][me] = h2_bits(__hmul2(__hadd2(as_h2(a), as_h2(0xDE00DE00u)), as_h2(d)));
+                ws[8 * hf + 2 * j + 1][me] = h2_bits(__hmul2(__hadd2(as_h2(b), as_h2(0xDE00DE00u)), as_h2(d)));
+            }
+            xs[8 * hf][me] = xa.x, xs[8 * hf + 1][me] = xa.y, xs[8 * hf + 2][me] = xa.z, xs[8 * hf + 3][me] = xa.w;
+            xs[8 * hf + 4][me] = xb.x, xs[8 * hf + 5][me] = xb.y, xs[8 * hf + 6][me] = xb.z, xs[8 * hf + 7][me] = xb.w;
+        }
+        __syncthreads();
+        if (s + 1 < NB) {
+            if (rk) qa = __ldg(qr + 2 * s + 2), sv = __ldg(sr + s + 1);
+            if (xo) xa = __ldg(xr + 4 * s + 4), xb = __ldg(xr + 4 * s + 5);
+        }
+        if (act) {
+#pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                const uint4 a0 = *(const uint4*) &xs[k][pg * 8], a1 = *(const uint4*) &xs[k][pg * 8 + 4];
+                const uint4 v0 = *(const uint4*) &ws[k][rc], v1 = *(const uint4*) &ws[k][rc + 4];
+                const uint32_t a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(v[j]), acc[i][j]);
+            }
+            if (LV && (s + 1) % F == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) {
+                        if (LV == 1) hi[i][j] = __hadd2(hi[i][j], acc[i][j]);
+                        else { const float2 f = __half22float2(acc[i][j]); su[i][j] += f.x + f.y; }
+                        acc[i][j] = as_h2(0u);
+                    }
+            }
+        }
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int t = t0 + pg * 8 + i;
+        if (t >= T) break;
+        float r[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f = __half22float2(acc[i][j]);
+            r[j] = f.x + f.y;
+            if (LV == 1) { const float2 g = __half22float2(hi[i][j]); r[j] += g.x + g.y; }
+            if (LV == 2) r[j] += su[i][j];
+        }
+        OUT* o = y + (size_t) t * ldy + r0 + rc;
+        if constexpr (sizeof(OUT) == 4) {
+            if (r0 + rc + 8 <= rows) *(float4*) o = make_float4(r[0], r[1], r[2], r[3]), *(float4*) (o + 4) = make_float4(r[4], r[5], r[6], r[7]);
+            else
+                for (int j = 0; j < 8 && r0 + rc + j < rows; ++j) o[j] = r[j];
+        } else if (r0 + rc + 8 <= rows) {
+            uint4 v;
+            *(__half2*) &v.x = __floats2half2_rn(r[0], r[1]), *(__half2*) &v.y = __floats2half2_rn(r[2], r[3]);
+            *(__half2*) &v.z = __floats2half2_rn(r[4], r[5]), *(__half2*) &v.w = __floats2half2_rn(r[6], r[7]);
+            *(uint4*) o = v;
+        } else
+            for (int j = 0; j < 8 && r0 + rc + j < rows; ++j) o[j] = __float2half_rn(r[j]);
+    }
+}
+
 // 21 Dec (night): k_moe_half with 128 threads a block and 8 rows a lane (a warp = 8 picks x 256 rows, a tile = 4 warps): four shared
 // loads for 64 multiply-adds instead of three for 32. FL 0: the f16 chains run over all of K
-template <bool UP, int FL = 0>
+// L2: every L2 steps (32 L2 columns) the chains go to a second f16 level (22 Dec, M5N_MOEF)
+template <bool UP, int FL = 0, int L2 = 0>
 __global__ void __launch_bounds__(128) k_moe_half2(PfExp E, const PfTile* __restrict__ tiles, int t0, const __half* __restrict__ xin,
                                                    const float* __restrict__ wsel, void* __restrict__ out) {
     constexpr int K = UP ? LAT : FEC, NB = K / 32, NOUT = UP ? FEC : LAT;
@@ -2050,7 +2187,7 @@ __global__ void __launch_bounds__(128) k_moe_half2(PfExp E, const PfTile* __rest
     const uint2* xrow = xp < tl.n ? (const uint2*) (xin + (size_t) (UP ? rows[xp] / TK : rows[xp]) * K + xk) : nullptr;
     uint2 x0 = make_uint2(0, 0), x1 = make_uint2(0, 0);
     if (xrow) x0 = __ldg(xrow), x1 = __ldg(xrow + 4);
-    __half2 acc[8][8];
+    __half2 acc[8][8], hi[8][8];
     float sum[8][8];
 #pragma unroll
     for (int i = 0; i < 8; ++i)
@@ -2058,6 +2195,7 @@ __global__ void __launch_bounds__(128) k_moe_half2(PfExp E, const PfTile* __rest
         for (int j = 0; j < 8; ++j) {
             acc[i][j] = as_h2(0u);
             if (FL) sum[i][j] = 0.f;
+            if (L2) hi[i][j] = as_h2(0u);
         }
     for (int s = 0; s < NB; ++s) {
         __syncthreads();
@@ -2094,6 +2232,12 @@ __global__ void __launch_bounds__(128) k_moe_half2(PfExp E, const PfTile* __rest
 #pragma unroll
                     for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(v[j]), acc[i][j]);
             }
+            if (L2 && (s + 1) % (L2 ? L2 : 1) == 0) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) hi[i][j] = __hadd2(hi[i][j], acc[i][j]), acc[i][j] = as_h2(0u);
+            }
             if (FL && (s + 1) % (FL ? FL : 1) == 0 && s + 1 < NB) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i)
@@ -2119,6 +2263,7 @@ __global__ void __launch_bounds__(128) k_moe_half2(PfExp E, const PfTile* __rest
         for (int j = 0; j < 8; ++j) {
             const float2 f = __half22float2(acc[i][j]);
             r[j] = f.x + f.y + (FL ? sum[i][j] : 0.f);
+            if (L2) { const float2 g = __half22float2(hi[i][j]); r[j] += g.x + g.y; }
         }
         if (UP) {
             uint4 h;
@@ -2220,6 +2365,7 @@ __global__ void __launch_bounds__(256) k_moe_dnh0(PfExp E, const PfTile* __restr
     }
 }
 // 22 Dec evening: k_moe_dnh0 on the column layout of M5N_DNCOL, the same bits
+template <int L2 = 0>
 __global__ void __launch_bounds__(256) k_moe_dnh0c(PfExp E, const PfTile* __restrict__ tiles, int t0, const __half* __restrict__ xin,
                                                           const float* __restrict__ wsel, void* __restrict__ out) {
     constexpr int K = FEC, NB = K / 32, WP = 4;
@@ -2245,11 +2391,14 @@ __global__ void __launch_bounds__(256) k_moe_dnh0c(PfExp E, const PfTile* __rest
     const uint2* xrow = xt && xp < tl.n ? (const uint2*) (xin + (size_t) rows[xp] * K + xk) : nullptr;
     uint2 x0 = make_uint2(0, 0), x1 = make_uint2(0, 0);
     if (xrow) x0 = __ldg(xrow), x1 = __ldg(xrow + 4);
-    __half2 acc[WP][8];
+    __half2 acc[WP][8], hi[WP][8];
 #pragma unroll
     for (int i = 0; i < WP; ++i)
 #pragma unroll
-        for (int j = 0; j < 8; ++j) acc[i][j] = as_h2(0u);
+        for (int j = 0; j < 8; ++j) {
+            acc[i][j] = as_h2(0u);
+            if (L2) hi[i][j] = as_h2(0u);
+        }
     for (int s = 0; s < NB; ++s) {
         __syncthreads();
         {
@@ -2289,6 +2438,12 @@ __global__ void __launch_bounds__(256) k_moe_dnh0c(PfExp E, const PfTile* __rest
 #pragma unroll
                     for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(v[j]), acc[i][j]);
             }
+            if (L2 && (s + 1) % (L2 ? L2 : 1) == 0) {
+#pragma unroll
+                for (int i = 0; i < WP; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) hi[i][j] = __hadd2(hi[i][j], acc[i][j]), acc[i][j] = as_h2(0u);
+            }
         }
     }
     if (!act) return;
@@ -2302,11 +2457,206 @@ __global__ void __launch_bounds__(256) k_moe_dnh0c(PfExp E, const PfTile* __rest
         for (int j = 0; j < 8; ++j) {
             const float2 v = __half22float2(acc[i][j]);
             o[j] = v.x + v.y;
+            if (L2) { const float2 g = __half22float2(hi[i][j]); o[j] += g.x + g.y; }
         }
         const float w = wsel[pick];
         float* at = (float*) out + (size_t) pick * LAT + n0;
 #pragma unroll
         for (int j = 0; j < 4; ++j) at[8 * (4 * (lane & 7) + j) + (lane >> 3)] = o[j] * w, at[8 * (4 * (lane & 7) + j) + (lane >> 3) + 4] = o[4 + j] * w;
+    }
+}
+// 22 Dec (evening): k_moe_half2's UP over tiles of up to 64 picks, 256 threads: a decoded weight serves twice the picks. The same f16 chains: its bits
+constexpr int G2W = 64;
+__global__ void __launch_bounds__(256) k_moe_up64(PfExp E, const PfTile* __restrict__ tiles, int t0, const __half* __restrict__ xin, void* __restrict__ out) {
+    constexpr int K = LAT, NB = K / 32;
+    __shared__ __align__(16) __half2 xs[G2K][G2W + 4];
+    __shared__ __align__(16) __half2 ws[G2K][G2N + 4];
+    __shared__ __half2 lut[256];
+    const PfTile tl = tiles[t0 + blockIdx.x];
+    const int n0 = blockIdx.y * G2N, tid = threadIdx.x, pg = tid >> 5, lane = tid & 31, rc = lane * 8;
+    const bool act = pg * 8 < tl.n;
+    lut[tid] = __floats2half2_rn(kMx[tid & 15], kMx[tid >> 4]);
+    const uint8_t* base = E.base[tl.u];
+    const size_t row = (size_t) (n0 + tid);
+    const uint4* qrow = (const uint4*) (base + row * NB * 16);
+    const uint8_t* srow = base + UP_QS + row * NB;
+    uint4 q = __ldg(qrow);
+    float sc = e8m0_half(__ldg(srow));
+    const int* rows = E.rows + tl.o0;
+    const int xp = tid >> 2, xk = (tid & 3) * 4;
+    const uint2* xrow = xp < tl.n ? (const uint2*) (xin + (size_t) (rows[xp] / TK) * K + xk) : nullptr;
+    uint2 x0 = make_uint2(0, 0), x1 = make_uint2(0, 0);
+    if (xrow) x0 = __ldg(xrow), x1 = __ldg(xrow + 4);
+    __half2 acc[8][8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+#pragma unroll
+        for (int j = 0; j < 8; ++j) acc[i][j] = as_h2(0u);
+    for (int s = 0; s < NB; ++s) {
+        __syncthreads();
+        {
+            const uint32_t w4[4] = {q.x, q.y, q.z, q.w};
+            const __half2 sc2 = __float2half2_rn(sc);
+#pragma unroll
+            for (int j = 0; j < 4; ++j)
+#pragma unroll
+                for (int b = 0; b < 4; ++b) ws[4 * j + b][tid] = __hmul2(lut[(w4[j] >> (8 * b)) & 255], sc2);
+            uint32_t* xw = (uint32_t*) &xs[xk][xp];
+            xw[0] = (x0.x & 0xffff) | (x1.x << 16);
+            xw[G2W + 4] = (x0.x >> 16) | (x1.x & 0xffff0000u);
+            xw[2 * (G2W + 4)] = (x0.y & 0xffff) | (x1.y << 16);
+            xw[3 * (G2W + 4)] = (x0.y >> 16) | (x1.y & 0xffff0000u);
+        }
+        __syncthreads();
+        if (s + 1 < NB) {
+            q = __ldg(qrow + s + 1), sc = e8m0_half(__ldg(srow + s + 1));
+            if (xrow) x0 = __ldg(xrow + (s + 1) * 8), x1 = __ldg(xrow + (s + 1) * 8 + 4);
+        }
+        if (act)
+#pragma unroll
+            for (int kk = 0; kk < G2K; ++kk) {
+                const uint4 a0 = *(const uint4*) &xs[kk][pg * 8], a1 = *(const uint4*) &xs[kk][pg * 8 + 4];
+                const uint4 v0 = *(const uint4*) &ws[kk][rc], v1 = *(const uint4*) &ws[kk][rc + 4];
+                const uint32_t a[8] = {a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w}, v[8] = {v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, v1.z, v1.w};
+#pragma unroll
+                for (int i = 0; i < 8; ++i)
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(v[j]), acc[i][j]);
+            }
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int pk = pg * 8 + i;
+        if (pk >= tl.n) break;
+        float r[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float2 f = __half22float2(acc[i][j]);
+            r[j] = f.x + f.y;
+        }
+        uint4 h;
+        *(__half2*) &h.x = __floats2half2_rn(relu2c(r[0]), relu2c(r[1])), *(__half2*) &h.y = __floats2half2_rn(relu2c(r[2]), relu2c(r[3]));
+        *(__half2*) &h.z = __floats2half2_rn(relu2c(r[4]), relu2c(r[5])), *(__half2*) &h.w = __floats2half2_rn(relu2c(r[6]), relu2c(r[7]));
+        *(uint4*) ((__half*) out + (size_t) rows[pk] * FEC + n0 + rc) = h;
+    }
+}
+// 22 Dec (evening): k_moe_dnh0c with a half2 as two neighbouring rows of one column (a byte of the column layout) instead of two columns of one
+// row: a warp's 4 picks skip every single column whose 4 relu^2 values are 0 (54 % of them; of the column pairs only 29 %). x is one half of its
+// pair, spread over both rows by HFMA2's operand selector. L2: every L2 steps (32 L2 columns) the f16 chains go to a second f16 level
+__device__ __forceinline__ __half2 lo2(uint32_t u) { return __half2half2(__low2half(as_h2(u))); }
+__device__ __forceinline__ __half2 hi2(uint32_t u) { return __half2half2(__high2half(as_h2(u))); }
+template <int L2 = 8>
+__global__ void __launch_bounds__(256) k_moe_dnr(PfExp E, const PfTile* __restrict__ tiles, int t0, const __half* __restrict__ xin, const float* __restrict__ wsel,
+                                                 void* __restrict__ out) {
+    constexpr int K = FEC, NB = K / 32, WP = 4;
+    __shared__ __align__(16) __half2 xs[G2K][G2M + 4];
+    __shared__ __align__(16) __half2 ws[32][G2N / 2 + 4];
+    __shared__ __half2 lut[256];
+    const PfTile tl = tiles[t0 + blockIdx.x];
+    const int n0 = blockIdx.y * G2N, tid = threadIdx.x, pg = tid >> 5, lane = tid & 31;
+    const bool act = pg * WP < tl.n;
+    lut[tid] = __floats2half2_rn(kMx[tid & 15], kMx[tid >> 4]);
+    const uint8_t* base = E.base[tl.u] + UP_QS + UP_SC;
+    const uint32_t* cq = (const uint32_t*) (base + n0 / 2) + lane + (size_t) pg * DNW;   // rows 8 lane .. + 7 of the columns pg, pg + 8, + 16, + 24
+    const uint2* cs = (const uint2*) (base + DN_QS + n0) + lane;
+    uint32_t q[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) q[j] = __ldg(cq + (size_t) (8 * j) * DNW);
+    uint2 ev = __ldg(cs);
+    const int* rows = E.rows + tl.o0;
+    const bool xt = tid < 128;
+    const int xp = (tid & 127) >> 2, xk = (tid & 3) * 4;
+    const uint2* xrow = xt && xp < tl.n ? (const uint2*) (xin + (size_t) rows[xp] * K + xk) : nullptr;
+    uint2 x0 = make_uint2(0, 0), x1 = make_uint2(0, 0);
+    if (xrow) x0 = __ldg(xrow), x1 = __ldg(xrow + 4);
+    __half2 acc[WP][4], hi[WP][4];
+#pragma unroll
+    for (int i = 0; i < WP; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            acc[i][j] = as_h2(0u);
+            if (L2) hi[i][j] = as_h2(0u);
+        }
+    for (int s = 0; s < NB; ++s) {
+        __syncthreads();
+        {
+            __half2 sc[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t e = (j < 2 ? ev.x : ev.y) >> (16 * (j & 1));
+                sc[j] = __floats2half2_rn(e8m0_half((uint8_t) e), e8m0_half((uint8_t) (e >> 8)));
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint4 v;
+                *(__half2*) &v.x = __hmul2(lut[q[j] & 255], sc[0]), *(__half2*) &v.y = __hmul2(lut[(q[j] >> 8) & 255], sc[1]);
+                *(__half2*) &v.z = __hmul2(lut[(q[j] >> 16) & 255], sc[2]), *(__half2*) &v.w = __hmul2(lut[q[j] >> 24], sc[3]);
+                *(uint4*) &ws[pg + 8 * j][lane * 4] = v;
+            }
+        }
+        if (xt) {
+            uint32_t* xw = (uint32_t*) &xs[xk][xp];
+            xw[0] = (x0.x & 0xffff) | (x1.x << 16);
+            xw[G2M + 4] = (x0.x >> 16) | (x1.x & 0xffff0000u);
+            xw[2 * (G2M + 4)] = (x0.y & 0xffff) | (x1.y << 16);
+            xw[3 * (G2M + 4)] = (x0.y >> 16) | (x1.y & 0xffff0000u);
+        }
+        __syncthreads();
+        if (s + 1 < NB) {
+            const uint32_t* cn = cq + (size_t) (32 * (s + 1)) * DNW;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) q[j] = __ldg(cn + (size_t) (8 * j) * DNW);
+            ev = __ldg(cs + (size_t) (s + 1) * DNW);
+            if (xrow) x0 = __ldg(xrow + (s + 1) * 8), x1 = __ldg(xrow + (s + 1) * 8 + 4);
+        }
+        if (act) {
+#pragma unroll
+            for (int kk = 0; kk < G2K; ++kk) {
+                const uint4 a0 = *(const uint4*) &xs[kk][pg * WP];
+                const uint32_t any = a0.x | a0.y | a0.z | a0.w;
+                const uint32_t a[4] = {a0.x, a0.y, a0.z, a0.w};
+                if (any & 0xffffu) {
+                    const uint4 v = *(const uint4*) &ws[kk][lane * 4];
+                    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int i = 0; i < WP; ++i)
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) acc[i][j] = __hfma2(lo2(a[i]), as_h2(w[j]), acc[i][j]);
+                }
+                if (any >> 16) {
+                    const uint4 v = *(const uint4*) &ws[kk + 16][lane * 4];
+                    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int i = 0; i < WP; ++i)
+#pragma unroll
+                        for (int j = 0; j < 4; ++j) acc[i][j] = __hfma2(hi2(a[i]), as_h2(w[j]), acc[i][j]);
+                }
+            }
+            if (L2 && (s + 1) % (L2 ? L2 : 1) == 0) {
+#pragma unroll
+                for (int i = 0; i < WP; ++i)
+#pragma unroll
+                    for (int j = 0; j < 4; ++j) hi[i][j] = __hadd2(hi[i][j], acc[i][j]), acc[i][j] = as_h2(0u);
+            }
+        }
+    }
+    if (!act) return;
+#pragma unroll
+    for (int i = 0; i < WP; ++i) {
+        const int p = pg * WP + i;
+        if (p >= tl.n) break;
+        const int pick = rows[p];
+        float o[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 v = __half22float2(acc[i][j]);
+            if (L2) { const float2 g = __half22float2(hi[i][j]); v.x += g.x, v.y += g.y; }
+            o[2 * j] = v.x, o[2 * j + 1] = v.y;
+        }
+        const float w = wsel[pick];
+        float4* at = (float4*) ((float*) out + (size_t) pick * LAT + n0 + lane * 8);
+        at[0] = make_float4(o[0] * w, o[1] * w, o[2] * w, o[3] * w), at[1] = make_float4(o[4] * w, o[5] * w, o[6] * w, o[7] * w);
     }
 }
 

@@ -691,7 +691,8 @@ the default build compiles the same sources as without it (`unifdef -UQ4E_TITAN`
 `q4e_pf_read.cuh` gives them back byte for byte). Checked on one machine only: an X79 board, Xeon E5-2697 v2 (AVX, no AVX2),
 64 GB DDR3, 2 × Titan Xp on PCIe 3.0 x16 (P2P works), driver 580, CUDA 12.9.
 
-- **12 GB instead of 16.** The Q6_K down experts (20 of ggml-org's layers) become Q5_K at load, with a port of llama.cpp's
+- **12 GB instead of 16.** The Q6_K down experts (20 layers of the file it was made with; none of the 40 main layers in
+  ggml-org's Q4_K_M as of 22 Dec, [#64](https://github.com/Megla123/Scream-P100/issues/64)) become Q5_K at load, with a port of llama.cpp's
   `quantize_row_q5_K_ref` (MIT): 480 MiB less a card, a largest per-layer error of 1.8-3.9 % of max |w| (`Q4E_KEEP_Q6K=1`
   keeps Q6_K). `Q4E_SNAP_T`: GDN snapshots only for draft windows up to that size; `Q4E_GRAPH_T`: exact graphs only up to
   that size (larger windows run their parts directly since [#75](https://github.com/Megla123/Scream-P100/pull/75)); the

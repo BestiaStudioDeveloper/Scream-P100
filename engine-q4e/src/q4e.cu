@@ -1156,7 +1156,7 @@ void load_layer(Card& k, const GgufMin& g, Layer& L, int il, const std::vector<i
                 : L.gu_type == T_IQ3_S ? (size_t) (N / 256) * IQ3S_SB : ge.row_bytes();
         L.gu_eb = L.gu_rb * FFH;
 #ifdef Q4E_TITAN
-        // Q6_K down experts (ggml-org: 20 layers) as Q5_K: memory (Q4E_KEEP_Q6K=1: keep Q6_K)
+        // Q6_K down experts as Q5_K (which layers have them depends on the file): memory (Q4E_KEEP_Q6K=1: keep Q6_K)
         const bool titan_q5 = de.type == G_Q6_K && !std::getenv("Q4E_KEEP_Q6K");
         L.d_type = titan_q5 ? (int) T_Q5_K : (int) de.type;
 #else

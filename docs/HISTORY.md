@@ -104,6 +104,19 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (morning):** 🚀 **q4e writes sampled replies 14-16 % faster, the same tokens.** A sampled token brought its whole
+  row of 248,320 logits to the host to find the 64 best, ~0.8 ms a token; now the cards sort their blocks, a request's `logit_bias`
+  added there, and the host merges short lists. The MTP layer drafts after the token the sampler took (it followed the greedy one).
+  Temperature 0.7 with top-p 0.95: 121.9 -> 141.5 tok/s at 125 W; greedy as before. The prompt reader's buffers share one pool a
+  card, so `Q4E_PF_CHUNK=4096` fits beside three slots: a 36k read 1,787 -> 1,884 tok/s, greedy writing 0-2 % slower than with
+  chunks of 2048. All 15 seeded texts, the short prompts, a 36k and a 137k read are the same bit for bit. DFlash 2 is ported and off:
+  it does not pay here ([docs/Q4E.md](Q4E.md#sampled-replies-and-a-smaller-reader-22-dec-2026)).
+- **22 Dec 2026:** 🤝 **Four P100s on `main`, opt-in** (Leachman-p100, #79): the four-card proof of concept for Flash-Next
+  (`build.sh --4x`; KaneQuah, itsskin and Kenzu's work on branch `poc-4x-p100`) applies to today's engine. `engine/` and
+  `CMakeLists.txt` are untouched and `build.sh` makes the same cmake calls without `--4x`. We have two cards: both splits
+  (`FF4X=64` and `32`) build here, the runs are the owners'. On 146 greedy requests four cards score as two do; the answers part
+  after a median of 37 tokens, because each card's partial sum is rounded to fp16 before the cards add them
+  ([docs/POC-4X.md](POC-4X.md)).
 - **21 Dec 2026 (late night):** 🤝 **q4e on Kepler** (technomonkey58, [#75](https://github.com/Megla123/Scream-P100/pull/75)):
   `ARCH=sm_35` builds q4e with CUDA 11.8 and g++ up to 11 for two Quadro K6000 12 GB: the Titan Xp build's f32 prompt path,
   f32 stand-ins for `__hadd2` / `__hmul2` / `__hsub2` below sm_37, and 11.x's `cudaGraphInstantiate`. Qwen4-35B-A3B

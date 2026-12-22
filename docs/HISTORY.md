@@ -104,6 +104,32 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 85 tok/s with drafts and reads 18 % faster.**
+  - **Drafts.** Meta's DFlash 2 drafter (5 layers of the model's width) runs on both cards, 1.0 GiB each. The model checks up to 7
+    drafts in one window, and the number offered follows the drafter's own confidence and the measured time of each window size.
+    On 20 prompts at 125 W: 52 -> 85 tok/s, code up to 137, 2.9 tokens a round. All 20 replies are the same with and without drafts.
+  - **Windows.** The new product `k_lr` gives each lane whole rows, so a warp shares one broadcast of x, and 8 tokens cost twice as much
+    as one. It needs the Q4_K rows interleaved in groups of 32. A window's attention reads each K / V row once for all its tokens.
+    A token's bits depend on neither the window nor the tile.
+  - **Exchange.** A `float2` store to the other card was split into 4-byte stores by the compiler: 8 rows took 465 us, 51 us as one
+    64-bit store.
+  - **Reading, the same bits** (the logits and the hidden states of three texts, `cmp`). Interleaved rows +6 %; a chunk in two halves, one
+    crossing while the other computes, +5 %; the rest from the last layer (only K and V where no logits are needed), smaller tiles
+    for a chunk's rest and register banks. 3,635 tokens at 125 W 349 -> 413 tok/s, 32,715 tokens 325 -> 379; at 185 W 399 -> 489
+    and 372 -> 441.
+  - **Register banks.** The P100 reads register r from bank r % 4, and ptxas lets a third of the f16 multiply-adds collide.
+    `tools/sassfix.py` renumbers running sums after ptxas, proves each plan and compares the code afterwards: +4 % at 185 W. An early version
+    gave results that changed from run to run, because memory and conversion instructions read their registers late.
+    Short tests passed; none of 20 long replies did.
+  - **Chats.** The template drops the last answer's reasoning from the next prompt, so the window layers' rings had to go back further
+    than they reach and the whole chat was read again. Snapshots at the end of each prompt fix that: 43.6 -> 1.3 s and
+    43.9 -> 0.26 s at 16.9k tokens. Other chats wait in RAM (8 GiB by default).
+  - **Fixed.** A chat that went back twice within 1,024 tokens (say, a new answer, stopped, and then an earlier message edited) could go on
+    from rows of the window layers' rings that had been overwritten. The engine now counts what the rings hold from the last row
+    written; `tools/test_back.py` compares such replies with a whole new read.
+  - **Tried and left off.** f16 sums over a whole row: +5.5 % reading, but 8 times the product's error. cuBLAS HGEMM: 0.5-3 % slower,
+    because the product was f16 already. Two more GEMM tile designs: not faster.
+
 - **22 Dec 2026 (morning):** 🚀 **q4e writes sampled replies 14-16 % faster, the same tokens.** A sampled token brought its whole
   row of 248,320 logits to the host to find the 64 best, ~0.8 ms a token; now the cards sort their blocks, a request's `logit_bias`
   added there, and the host merges short lists. The MTP layer drafts after the token the sampler took (it followed the greedy one).

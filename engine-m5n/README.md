@@ -274,6 +274,21 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
     -L$L/build/bin -lllama -lggml -lggml-base -Wl,-rpath,$L/build/bin
 ```
 
+### Other cards
+
+We build and test on the P100 (sm_60) only. Two reports from other machines:
+
+- **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `main` at `90f961a` with
+  `-arch=sm_61` in `build.sh` and nothing else changed. At `-c 65536` with `M5N_EMB_RAM=0`, 180 W a card, PCIe 3.0 x16 with P2P and
+  64 GB of RAM (47 GB in use): **70.8 tok/s** writing (median of six 400-token replies, wall clock), 66.8 after a 2,350-token
+  prompt, **903 tok/s** reading a 14,190-token prompt in FP32, 24 of 24 on a small coding test. About 30 % of the experts fit on
+  each card. Not compared with llama.cpp's logits.
+  **Set `M5N_PF_HALF=0` on these cards:** since 22 Dec `run_server.sh` reads prompts in FP16, which a GP102 or GP104 runs at 1/64 of its
+  FP32 rate.
+- **Two P100 without P2P** (Dell R740; propane865, [#78](https://github.com/Megla123/Scream-P100/pull/78)): the engine finds that a test store between
+  the cards does not arrive and exchanges through mapped host memory. A 4,198-token prompt read in chunks at 773 tok/s, and
+  its 128 greedy tokens were the same as with the prompt read one token at a time (83 tok/s).
+
 ## Run
 
 ```bash

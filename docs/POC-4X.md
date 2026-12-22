@@ -146,6 +146,20 @@ The scores do not move (one run each):
 | English questions | 16 / 16 | 16 / 16 | 16 / 16 |
 | four reasoning tasks | 4 / 4 | 4 / 4 | 4 / 4 |
 
+Speed on `main` as merged (`cc125f2`), the same machine, UD-Q4_K_XL at 512k, `--spec 4`, 150 W a card
+([the report](https://github.com/Megla123/Scream-P100/pull/79#issuecomment-7955188799)): `bench/bench.py`, three runs a build, each on a fresh
+load, the two builds in turn. Four cards: `build.sh --4x` (`FF4X=64`) with `FNX_PF_GATHER=direct`, `FNX_PF_SP=0`, `FNX_PLE_RAM=1`,
+`FNX_EXPERT_RAM_GIB=36.0`; two cards: plain `build.sh` with `FNX_EXPERT_RAM_GIB=51.571`, `FNX_EXPERT_DYN_GIB=20.16`, `FNX_PF_SP=1`.
+
+| tok/s, mean of three | two cards | four cards | |
+|---|---:|---:|---:|
+| fresh writing | 55.5 | 76.8 | +38 % |
+| edit, Python | 64.4 | 124.5 | +93 % |
+| edit, Markdown | 65.8 | 130.7 | +99 % |
+| reading a 38.9k-token prompt | 859 | 1,175 | +37 % |
+| writing right after that read | 51.1 | 66.1 | +29 % |
+| reading 2k to 20k tokens, seven prompts | 500 to 847 | 610 to 1,147 | +15 to +35 % |
+
 ## What limits this machine
 
 Everything that goes between the cards and RAM crosses one PCIe 3.0 x4 link: about 3.5 GB/s in each direction, **for all

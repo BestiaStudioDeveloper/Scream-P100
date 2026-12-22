@@ -463,6 +463,8 @@ the P100's kernels and bits.
 | `Q4E_KV_KEEP_TIER_MIB` | 2000 (1400) | card memory left beside K/V with two tiers (the chunked read's) |
 | `Q4E_KV_MIN_CACHE` | 65536 (20480) | the least positions of slot 0's cache on the cards; fewer extra slots if they would make it smaller |
 | `Q4E_PARK_MIB` | 4000 | page-locked host memory a card for parked conversations (0: none; ~15 KB a token a card). Full: compacted when the room is there in pieces, else a parked conversation's older forms go first, then the oldest |
+| `Q4E_TABLES_RAM` | 1 | PLE's table (~11 GB) copied into the engine's own RAM at load; 0: read from the model file's mapping |
+| `Q4E_TABLES_PIN` | 0 (M40: 1) | 1: that copy is page-locked, so the kernel cannot swap it out when RAM runs short ([below](#parked-conversations)); the same bits |
 | `Q4E_PARK_MIN` | 256 | shorter conversations are not parked |
 | `Q4E_PARK_PROMPT_MAX` | 32768 | prompts of up to this many positions are parked as read |
 | `Q4E_PICK_TOP` | 1 | (22 Dec) 0: a sampled or biased pick reads its whole row of logits on the host, as before, instead of the cards' candidates ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)); the same tokens |
@@ -628,7 +630,7 @@ its size (since 11 Dec: "Two agents' long conversations parked" above; before, t
 conversation costs parked is about 1.8 GB a card per 120k positions, so the default holds roughly two interleaved
 conversations' worth.
 
-Two things we measured that the knobs do not say:
+Three things the knobs do not say:
 
 - **Page-locked, so the budget has a wall below free RAM.** The pool is allocated once and never given back, so raising
   `Q4E_PARK_MIB` trades against every other pinned allocation, not against the page cache. At 24000-30000 a card
@@ -636,6 +638,12 @@ Two things we measured that the knobs do not say:
   then failed outright: `out of memory at cudaMalloc` for the checkpoint a read's last chunk allocates on the cards. Two
   interleaved conversations of ~140k positions each fit in 8000-12000 a card; one conversation's worth fits in the
   default 4000.
+- **The pool can push PLE's table into swap** (ggppdk, [#82](https://github.com/Megla123/Scream-P100/issues/82)). The table
+  is ~11 GB of ordinary memory unless `Q4E_TABLES_PIN=1`, and a prompt reads random rows of it for every token. On two P100
+  with 93 GiB of RAM, `--conversation-cache-mib 8192` (16 GiB page-locked) left 5.8 GB of the table in swap: a 54,051-token
+  prompt read at 1,445 tok/s, against 1,719 with 4096 and nothing swapped. Writing looked normal, and nothing was logged. To
+  check, look at `VmSwap` in `/proc/<pid>/status` of the running `q4e`. If it is more than a few hundred MB, make the pool
+  smaller, or set `Q4E_TABLES_PIN=1` if the RAM holds both.
 - **Oldest-first takes the largest first.** A 288k-token conversation, the oldest and the largest in a full pool (63
   entries, 10.5 GB a card), was the first to go — and the next turn read it from scratch, 183 s, although the host had
   tens of GB free (measured before 11 Dec; older forms of the conversation being parked now go before it, but past them

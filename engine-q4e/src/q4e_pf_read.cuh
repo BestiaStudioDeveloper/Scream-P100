@@ -15,6 +15,13 @@
 #include <condition_variable>
 #include <functional>
 #include <mutex>
+#ifdef Q4E_PF_CUBLAS
+#ifndef Q4E_TITAN
+#error "Q4E_PF_CUBLAS is for the f32 prompt path only (Q4E_TITAN: sm_52, sm_61 Titan Xp, sm_35); build with CUBLAS=1 and one of those ARCH"
+#endif
+#include <cublas_v2.h>
+#include <map>
+#endif
 
 #include "q4e_pf.cuh"
 
@@ -192,10 +199,139 @@ void run_gemm(const P& p, dim3 g, cudaStream_t st) {
     else k_gemm<P, NT, RG, RL, TL, 0><<<g, NT, 0, st>>>(p);
 #endif
 }
+#ifdef Q4E_PF_CUBLAS
+// ---------------------------------------------------------------- Q4E_PF_CUBLAS (22 Dec 2026, plutext, #64): the f32 read's dense products as cuBLAS
+// Built only with CUBLAS=1 (build.sh: -DQ4E_PF_CUBLAS, links cuBLAS) and only for the Q4E_TITAN f32 prompt path; then on with
+// Q4E_PF_CUBLAS=1 at run time. dense8() products in one split from column 0 with 64 or more tokens go through cublasSgemm instead of k_gemm32:
+// the Q8_0 rows made f32 in a scratch buffer (the last matrix kept, ~190 MiB a card in all), x made f32, Y = scale W X (+ Y), then
+// the token gate. Experts, the mixers, attention and shorter products stay on k_gemm32. On two Tesla M40 (sm_52), where k_gemm32
+// runs at ~45 % of the f32 peak against SGEMM's ~77 %, a 126k read took 167.5 -> 148.7 s. NOT the same bits: the sums are added in
+// another order (rms 2-5e-7 a product); greedy text parts after 22-31 tokens, the first token's KL 0.003-0.01 with the same top token.
+// Untested: a checkpoint re-read with an odd tail length against a straight read (cuBLAS may pick another kernel per shape).
+inline int cublas_mode() {   // 1: on; 2: both ways at each call, the differences on stderr (the first 60 calls), k_gemm32's result kept
+    static const int v = [] {
+        const char* e = std::getenv("Q4E_PF_CUBLAS");
+        const int x = e ? std::atoi(e) : 0;
+        if (x) std::fprintf(stderr, "q4e-pf: Q4E_PF_CUBLAS=%d: the read's one-split dense products through cuBLAS SGEMM (not the same bits as k_gemm32)\n", x);
+        return x;
+    }();
+    return v;
+}
+inline bool cublas_on() { return cublas_mode() == 1; }
+// 8 f16 -> 8 f32 a thread
+__global__ void k_cb_h2f(const __half* __restrict__ x, float* __restrict__ y, size_t n8) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 v = __ldg((const uint4*) x + i);
+    const float2 a = __half22float2(u2h(v.x)), b = __half22float2(u2h(v.y)), c = __half22float2(u2h(v.z)), d = __half22float2(u2h(v.w));
+    ((float4*) y)[2 * i] = make_float4(a.x, a.y, b.x, b.y);
+    ((float4*) y)[2 * i + 1] = make_float4(c.x, c.y, d.x, d.y);
+}
+// a Q8_0 block of 32 (Mat.q8 / Mat.q8d) -> 32 f32 a thread
+__global__ void k_cb_q8f(const int8_t* __restrict__ q, const __half* __restrict__ d, float* __restrict__ w, size_t nb) {
+    const size_t i = (size_t) blockIdx.x * 256 + threadIdx.x;
+    if (i >= nb) return;
+    const float s = __half2float(d[i]);
+    const uint4 a = __ldg((const uint4*) q + 2 * i), b = __ldg((const uint4*) q + 2 * i + 1);
+    const uint32_t v[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int k = 0; k < 8; ++k)
+        ((float4*) w)[8 * i + k] = make_float4(s * (float) (int8_t) (v[k] & 0xFF), s * (float) (int8_t) ((v[k] >> 8) & 0xFF),
+                                               s * (float) (int8_t) ((v[k] >> 16) & 0xFF), s * (float) (int8_t) (v[k] >> 24));
+}
+// Y[t][r] *= sigmoid(gs[t gstride]), r < M: blocks (ceil(M / 256), T)
+__global__ void k_cb_gate(float* __restrict__ Y, int ldy, int M, const float* __restrict__ gs, int gstride) {
+    const int t = blockIdx.y, r = blockIdx.x * 256 + threadIdx.x;
+    if (r < M) Y[(size_t) t * ldy + r] *= sigm(gs[(size_t) t * gstride]);
+}
+struct CbCard {
+    cublasHandle_t h = nullptr;
+    float *W = nullptr, *X = nullptr;
+    size_t wn = 0, xn = 0;
+    const int8_t* last = nullptr;   // the matrix in W
+    int lastM = 0;
+};
+inline CbCard& cb_card(cudaStream_t st) {   // one a stream; std::map keeps the references
+    static std::map<cudaStream_t, CbCard> m;
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    return m[st];
+}
+// false: not taken (the caller goes on with k_gemm32)
+inline bool dense8_cublas(const Mat& m, int M, int K, const __half* X, int ldx, int T, float* Y, int ldy, float scale, int acc, const float* gs,
+                          int gstride, cudaStream_t st) {
+    if (m.ncols != K || ldx != K || (K & 31) || ldy < M || T < 64) return false;
+    CbCard& c = cb_card(st);
+    if (!c.h) {
+        if (cublasCreate(&c.h) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("q4e-pf: cublasCreate");
+        cublasSetStream(c.h, st);
+    }
+    const size_t wn = (size_t) M * K, xn = (size_t) T * K;
+    if (wn > c.wn) {
+        if (c.W) { CK(cudaStreamSynchronize(st)); CK(cudaFree(c.W)); }
+        const size_t n = std::max(wn, (size_t) 6176 * 2048);
+        CK(cudaMalloc(&c.W, n * 4));
+        c.wn = n, c.last = nullptr;
+    }
+    if (xn > c.xn) {
+        if (c.X) { CK(cudaStreamSynchronize(st)); CK(cudaFree(c.X)); }
+        CK(cudaMalloc(&c.X, xn * 4));
+        c.xn = xn;
+    }
+    if (c.last != m.q8 || c.lastM < M) {
+        k_cb_q8f<<<(unsigned) cdiv((int) (wn / 32), 256), 256, 0, st>>>(m.q8, m.q8d, c.W, wn / 32);
+        c.last = m.q8, c.lastM = M;
+    }
+    k_cb_h2f<<<(unsigned) cdiv((int) (xn / 8), 256), 256, 0, st>>>(X, c.X, xn / 8);
+    const float alpha = scale, beta = acc ? 1.f : 0.f;
+    // W is [M][K] by rows = K x M by columns: op(A) = A^T; X [T][K] = K x T; Y [T][ldy] = ldy x T
+    if (cublasSgemm(c.h, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &alpha, c.W, K, c.X, K, &beta, Y, ldy) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("q4e-pf: cublasSgemm");
+    if (gs) {
+        if (acc) throw std::runtime_error("q4e-pf: cuBLAS path with a gate and acc");
+        k_cb_gate<<<dim3(cdiv(M, 256), T), 256, 0, st>>>(Y, ldy, M, gs, gstride);
+    }
+    return true;
+}
+#endif
 // Y (+)= g scale W . X for Q8_0 rows 0..M-1 of m (rows ldw = m.ncols long), splits of K columns
 inline void dense8(const Mat& m, int M, int K, int splits, const __half* X, int ldx, int T, float* Y, int ldy, size_t ysplit, float scale, int acc,
                    const float* gs, int gstride, cudaStream_t st, int cfg = -1, int col0 = 0) {   // col0: K columns from there on
     if (!m.q8) throw std::runtime_error("q4e-pf: a dense product needs Q8_0");
+#ifdef Q4E_PF_CUBLAS
+    if (splits == 1 && col0 == 0 && cublas_on() && dense8_cublas(m, M, K, X, ldx, T, Y, ldy, scale, acc, gs, gstride, st)) return;
+    static int g_cb_checks = 0;
+    std::vector<float> y0, y1;
+    const size_t yn = (size_t) (T - 1) * ldy + M;
+    const bool chk = splits == 1 && col0 == 0 && cublas_mode() == 2 && g_cb_checks < 60;
+    if (chk) {
+        y0.resize(yn), y1.resize(yn);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(y0.data(), Y, yn * 4, cudaMemcpyDeviceToHost));
+        if (!dense8_cublas(m, M, K, X, ldx, T, Y, ldy, scale, acc, gs, gstride, st)) y1.clear();
+        else {
+            CK(cudaStreamSynchronize(st));
+            CK(cudaMemcpy(y1.data(), Y, yn * 4, cudaMemcpyDeviceToHost));
+            CK(cudaMemcpy(Y, y0.data(), yn * 4, cudaMemcpyHostToDevice));
+        }
+    }
+    struct Chk {
+        std::function<void()> f;
+        ~Chk() { if (f) f(); }
+    } chk_;
+    if (chk && !y1.empty()) chk_.f = [&] {
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(y0.data(), Y, yn * 4, cudaMemcpyDeviceToHost));
+        double mx = 0, md = 0, sd = 0, sa = 0;
+        for (int t = 0; t < T; ++t)
+            for (int r = 0; r < M; ++r) {
+                const double a = y0[(size_t) t * ldy + r], b = y1[(size_t) t * ldy + r], d = std::fabs(a - b);
+                mx = std::max(mx, std::fabs(a)), md = std::max(md, d), sd += d * d, sa += a * a;
+            }
+        std::fprintf(stderr, "q4e-pf cublas check %d: M %d K %d T %d acc %d gate %d: max |y| %.4g, max |diff| %.4g, rms diff / rms y %.3g\n", g_cb_checks++, M, K, T,
+                     acc, gs ? 1 : 0, mx, md, std::sqrt(sd / std::max(sa, 1e-30)));
+    };
+#endif
     const Dense8 p{m.q8 + col0, m.q8d + col0 / 32, M, K, m.ncols, X, ldx, T, Y, ldy, ysplit, scale, acc, gs, gstride};
     cfg = cfg < 0 ? g_cfg : cfg;
 #if Q4E_F32

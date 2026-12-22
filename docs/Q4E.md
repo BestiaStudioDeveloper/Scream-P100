@@ -885,6 +885,39 @@ Other results from the same run:
 - RAM peaked at 21.9 GB and the cards used 22.1 GB each.
 - While writing, both cards are busy 96-97 % of the time, so the cards limit writing, not the CPU.
 
+### The read's dense products through cuBLAS (opt-in, not the same bits)
+
+On sm_52 `k_gemm32` runs at ~45 % of the f32 peak, and cuBLAS SGEMM at ~77 % (plutext's microbenchmarks, #64). An f32 build
+made with `CUBLAS=1` can send the read's dense products to cuBLAS instead:
+
+```bash
+ARCH=sm_52 CUBLAS=1 bash engine-q4e/build.sh   # -DQ4E_PF_CUBLAS, links cuBLAS; refused for builds without Q4E_TITAN
+Q4E_PF_CUBLAS=1 ...                            # at run time: on (unset or 0: k_gemm32, the same bits as a build without it)
+```
+
+- **What changes:** the `dense8()` products in one split with 64 or more tokens. The Q8_0 rows are made f32 in a scratch
+  buffer (kept while the next product uses the same matrix), x is made f32, `cublasSgemm` gives `Y = scale W X (+ Y)`, and a
+  small kernel applies the token gate. The experts, the hyper-connection mixers, attention and shorter products stay on
+  `k_gemm32`. It costs ~190 MiB a card, and the first read after loading ~0.7 s while cuBLAS starts.
+- **Not the same bits.** The sums are added in another order: each product matches `k_gemm32` to f32 rounding (rms relative
+  difference 2-5e-7), but greedy text parted after 31 of 32 tokens on a 15k prompt and after 22 on a 62k prompt. The first
+  token's KL was 0.003-0.01 with the same top token (q4e's own f16 and f32 paths differ by ~0.005). Run to run it is the same.
+- **Untested:** a checkpoint re-read with an odd tail length against a straight read. cuBLAS may pick another kernel for
+  another shape; chunks of 4096 and 8192 gave the same output.
+- `Q4E_PF_CUBLAS=2` runs both ways for the first 60 products and prints the differences, keeping `k_gemm32`'s result.
+
+plutext's two M40s (2 x Xeon E5-2697 v3, one card a socket, no P2P; ggml-org Q4_K_M at 128k, `--spec 2`, the read switches
+above and `Q4E_CKP_EVERY=4096`), through Strata's server, one binary:
+
+| 126k-token docx4j prompt | `k_gemm32` | cuBLAS | cuBLAS + `Q4E_PF_QSA2=1` |
+|---|---:|---:|---:|
+| first read | 167.5 s (752 tok/s) | 148.7 s (847) | **142.5 s (884)** |
+| each follow-up (~3.1k read again) | 4.85 s | 4.44 s | **4.28 s** |
+| six planted facts, asked twice | 12/12 | 12/12 | 12/12 |
+
+Standalone, a 15.4k read took 19.48 -> 18.0 s and a 62k read 80.7 -> 71.9 s. Writing is unchanged. On the P100 an f16 cuBLAS
+GEMM read only 3.5 % faster at a KL of 0.063, so the P100 build has no such switch.
+
 ## Limits
 
 - With the four-chat config on 16 GB cards, the extra slots hold 32,768, 8,192 and 8,192 positions. A short prompt that comes

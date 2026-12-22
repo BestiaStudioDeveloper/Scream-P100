@@ -3,6 +3,24 @@
 // k_d2_mm: f16 products over groups of 8 rows; k_d2_xchg: q4e's k_w_xchg.
 #include "q4e_d2.hpp"
 
+#ifdef Q4E_NO_D2   // builds for cards without the P100's fast f16 arithmetic (build.sh): the engine without the drafter
+#include <stdexcept>
+namespace q4e {
+D2Drafter::D2Drafter(const std::string& gguf, const int*, const cudaStream_t*, bool, int) : g_(gguf) {
+    throw std::runtime_error("Q4E_DFLASH2: the DFlash 2 drafter is in the P100 build (sm_60) only");
+}
+void D2Drafter::enqueue_tap(int, int, const float*, int, cudaStream_t) {}
+void D2Drafter::keep(int, int, const std::vector<int>&) {}
+void D2Drafter::prompt(int, const std::vector<int>&) {}
+int D2Drafter::ctx(const std::vector<int>&) { return 0; }
+void D2Drafter::inputs(int) {}
+void D2Drafter::enqueue_body(int, cudaStream_t) {}
+void D2Drafter::enqueue_tail(int, cudaStream_t, const float*, int) {}
+void D2Drafter::results(int) {}
+void D2Drafter::row(int, int, const std::vector<int>* const*, std::vector<std::pair<float, int>>&) const {}
+}  // namespace q4e
+#else
+
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -772,3 +790,4 @@ void D2Drafter::row(int e, int prev, const std::vector<int>* const ids[2], std::
 }
 
 }  // namespace q4e
+#endif   // Q4E_NO_D2

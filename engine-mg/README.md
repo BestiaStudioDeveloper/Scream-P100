@@ -14,12 +14,14 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
 | writing with the DFlash 2 drafter, average of 20 prompts | **88 tok/s** (code up to 130) | 94 tok/s ¹ | |
 | the same, 16 new prompts written after the tuning: code, reasoning, prose | **84 tok/s** (54-116) | | |
 | writing without a drafter | **52 tok/s** | | 48 / 49.3 |
-| reading 3,635 tokens (chunks of 1024) | **413 tok/s** | 489 tok/s | 349 / 399 |
-| reading 32,715 tokens | **379 tok/s** | 441 tok/s | 325 / 372 |
+| rewriting a Python file (a function renamed, an argument added), through the server | **162 tok/s** | | |
+| reading 3,635 tokens (chunks of 1024) | **433 tok/s** | | 349 / 399 |
+| reading 32,715 tokens | **401 tok/s** | | 325 / 372 |
+| through the server: reading 4,043 / 30,543 tokens | | **486** / 455 tok/s | |
 | a turn that adds 175 tokens, reading | 0.53 s | | 0.79 s |
 | a turn that adds 40 tokens, reading | 0.19 s | | 0.35 s |
 | the next question after a long reasoned answer (16.5k-token chat) | 0.3-1.3 s of reading | | 43 s |
-| through the server: a 98,394-token document | | 376 tok/s, then 63-68 tok/s writing at that depth | |
+| through the server: a 98,394-token document | | 405 tok/s, then 63-68 tok/s writing at that depth | |
 
 ¹ With both cards set to 185 W by hand. `MG_READ_POWER` raises the limit only while a long prompt is read.
 
@@ -33,10 +35,18 @@ Our own CUDA engine for Meta's Muse Glimmer 1.5 on two P100 16 GB cards (sm_60),
   |---|---|---|
   | 18 tokens | 0.0009 | 18/18 |
   | 24 tokens | 0.003 | 23/24 (one near tie) |
-  | last 64 of 3,635 tokens, read in chunks | 0.00128 | 62-63/64 |
+  | last 64 of 3,635 tokens, read in chunks | 0.00129 | 63/64 |
   | the same, one token at a time (writing's kernels) | 0.00132 | |
 
-- **The 22 Dec build against the 20 Dec one:**
+  The 3,635-token row is from the current build, the others from the builds before the evening of 22 Dec.
+
+- **The evening's reading kernels** (`k_gemm3`, `k_fa2`: +5 %, 414-423 -> 433-440 tok/s on 3,635 tokens, 379 -> 401 on 32,715) against the ones
+  before them (`MG_PF3=0 MG_FA=1`):
+  - not the same bits: a sum's two f16 halves are added in f16 before they go to f32, and the columns are added in another order;
+  - on 57,344 positions of seven texts (prose and code) the text's own next token is as likely as before (mean change +0.00002 nats, a text at
+    most 0.00014), and the top token is the same on 99.8 %; the KL against llama.cpp is 0.00129 on the last 64 of 3,635 tokens (0.00128);
+  - eight prompts that leave 2 to 107 tokens over a tile get the same next token, and the same bits whichever tile takes the rest.
+- **The 22 Dec daytime build against the 20 Dec one:**
   - reading gives the same bits: the last 64 rows of logits and the drafter's five layer inputs on three texts (`cmp`);
   - writing uses other kernels (`k_lr`, `k_wattn`), so its last bits differ; the KL against llama.cpp is the same (0.0013);
   - with drafts and without them, 20 of 20 greedy replies are the same tokens (28 of 28 others the same as the first drafter build's),
@@ -106,13 +116,19 @@ model's own GGUF repository. It has 5 layers of the model's width, and drafts a 
   - The two 16-byte loads that are multiplied with each other are kept a quarter turn apart, so their registers lie in different
     banks (see "Register banks").
   - KL 0.00128. A 32.7k-token read went from 228 to 285 tok/s.
+- **`k_fa2`** (`mg_fa2.cuh`, the default): `k_fa` with fewer instructions around the products.
+  - The ring's division is a running remainder, a tile that lies wholly inside every token's reach skips the masks, and the sums are only
+    rescaled when a row finds a new largest score.
+  - On the global layers a block takes 16 tokens x 4 heads, so a warp's 16 rows belong to one head.
+  - Alone it is 6-17 % faster; in the engine the gain is within the noise (0-0.3 % at 32.7k).
 - **`k_join`**, **`k_join_dma`**: the exchanges.
   - `MG_XSPLIT=4` runs the product that makes the partials in 4 parts of the chunk's tokens. Each part's copy overlaps the next
     part's product, with the same bits.
 
 ### `mg_pf.cuh`
 
-engine-q4e's `k_gemm` for a dense Q4_K problem.
+engine-q4e's `k_gemm` for a dense Q4_K problem. Since the evening of 22 Dec `k_gemm3` (next section) runs in its place; `MG_PF3=0` brings
+it back.
 
 - Weights are decoded to f16 and multiplied with HFMA2; the sums fold into f32 every 64 columns.
 - The default tile is 256 threads, 128 rows x 128 tokens, 8 x 8 outputs a lane. It was +4 % over q4e's tile, with the same bits
@@ -120,6 +136,26 @@ engine-q4e's `k_gemm` for a dense Q4_K problem.
 - What a chunk leaves over (up to 64 tokens) runs in tiles of its own size instead of a whole 128-token tile (`MG_REST`).
 - The last layer computes only K and V for the tokens whose logits nobody needs (`MG_LASTKV`).
 - A read of up to 16 tokens goes through the writing windows instead (`MG_SHORT`).
+
+### `mg_pf3.cuh`
+
+**`k_gemm3`**: the same tiles and products as `k_gemm`, with fewer instructions around them. The cards are busy all through a read, and 70 %
+of that time is this product, so what counts is the share of issue slots that are multiply-adds.
+
+- **The row length is a template parameter.** A thread's tokens lie at constant distances and its weights' pointer moves by a constant, so the
+  loads of a step of 64 columns take ~15 integer instructions instead of ~70.
+- **One `HADD2.F32` a fold.** A sum's two f16 halves are added and converted by one instruction, every 64 columns.
+- **Eight addresses in xor order.** Column group c of a row lies at c ^ (row & 7) in shared memory, so a thread finds the eight groups of
+  its products with one xor each, without bank conflicts.
+- **A shorter decoder.** A nibble left in the upper half of its byte is the f16 subnormal v 2^-20, so it goes into the multiply-add as it is,
+  and the scale carries 2^20. That overflows when d x scale reaches 0.0624. Two blocks of the model do (0.0637, in layer 2's Wdown): the
+  scales are checked at load, and a matrix with such a block keeps the plain decoder. Both decoders give the same bits.
+- **Result:** a layer's products take 21.75 ms instead of 23.02, and the best shape reaches 77 % of the f16 peak (72 % before).
+- **Tried without a gain:** skipping tiles whose attention weights are all zero (0.3 % of them are), a partly unrolled loop (2-4 % slower), and
+  another order of the loops.
+
+A warning for whoever changes the layout: a text whose length is a multiple of 128 never runs the smaller tiles that take a chunk's last 1-64
+tokens. An early version staged them in the wrong order, and speed and quality on 8,192-token texts looked fine.
 
 ### `mg_lr.cuh`
 
@@ -164,14 +200,15 @@ Loading, the exchange, the engine, the command line, and the serving side (`MgSe
 
 The P100 reads register r from bank r % 4, and an instruction with two sources in one bank takes a cycle more. ptxas (CUDA 12.4) does
 not avoid that: 36 % of the f16 multiply-adds of `k_gemm` had such a conflict. `build.sh` runs `tools/sassfix.py` between ptxas
-and fatbinary for reading's two kernels (`k_gemm`, `k_fa`).
+and fatbinary for reading's kernels (`k_gemm3`, `k_fa2` and the two before them). In `k_gemm3`'s main tile 590 conflicts become 111.
 
 - It only gives other register numbers to running sums. The instructions, their order and their control codes stay.
 - Every plan is proved symbolically before it is written, and the patched code is disassembled again and compared. A kernel whose
   plan cannot be proved stays as ptxas made it.
-- 1,486 conflicts became 334, and reading at 185 W got 4 % faster (at 125 W the power limit takes most of that back). The logits and
+- In `k_gemm` and `k_fa` 1,486 conflicts became 334, and reading at 185 W got 4 % faster (at 125 W the power limit takes most of that back). The logits and
   40 replies of 400 tokens (20 prompts, with and without drafts) are the same as in a build without it.
 - `MG_SASSFIX=0 ./build.sh` leaves it out. The first build takes a few minutes longer; the plans are kept in `~/.cache/sassfix`.
+  With the 22 Dec evening kernels a first build took 13 minutes on our PC, most of it in nvcc.
 - A warning for whoever wants to reuse the idea: memory, conversion and special-function instructions read their registers late. An
   early version of the tool did not know that, and its builds gave results that changed from run to run, while short tests passed.
 
@@ -220,6 +257,9 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 
 - `--tokens` takes int32 token ids. llama.cpp's `ref_dump` (`engine-m5n/ref/`) writes them, along with the reference logits.
 - `--chunk 1` reads one token at a time.
+- `--modes "0:1 4:3"` reads every file of `--tokens A,B,...` once for each pair `MG_PF3:MG_FA` (`--rounds R`: R times in turn) and prints the
+  time, the next token and a check sum of the logits. With `--nll DIR` it writes how likely each of the text's own next tokens was;
+  `../engine-m5n/tools/nll.py DIR 2 NAMES` compares the two.
 - `--win W --wfrom P` reads in windows of W tokens from position P on (with `--dump`: do the logits depend on the window?).
 
 ### Switches (environment variables)
@@ -234,6 +274,8 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_WATTN` | 1 | the windows' f16 attention (0: `k_attn_part`) |
 | `MG_XW` | 2 | floats a store of the windows' exchange (1: a count and a float) |
 | `MG_HALVES` | 1 | reading: a chunk in two halves on two streams, the same bits, +5 % |
+| `MG_PF3` | 4 | reading's product: 4 `k_gemm3`, 3 the same with the plain decoder everywhere, 0 `k_gemm` |
+| `MG_FA` | 3 | reading's attention: 3 `k_fa2`, 2 the same without the one-head blocks, 1 `k_fa`, 0 the f32 kernels |
 | `MG_LASTKV`, `MG_REST` | 1, 1 | reading: only K and V in the last layer where no logits are needed; small tiles for a chunk's rest. The same bits |
 | `MG_SHORT` | 16 | a read of up to this many tokens goes through windows |
 | `MG_SNAPS` | 3 | snapshots a conversation keeps (0: none) |
@@ -241,14 +283,14 @@ VOCAB=202048 python3 tools/compare.py REF_DIR DUMP_DIR 0
 | `MG_CHUNK` / `--chunk` | 1024 | tokens read in one chunk |
 | `MG_AHG` | 4 | writing's attention: the card's 16 query heads in 4 groups of blocks (2, 1: fewer). Each query's operations stay the same, so the same bits; +3.4 % short, +2.6 % at 3.6k |
 | `MG_POOL`, `MG_EMB_RAM` | 1, 1 | card 1 on one thread for the whole run instead of a new thread a token (+0.6 %); the token table copied out of the model file's mapping at load (no page faults between tokens) |
-| `MG_GEMM=0..5` | 4 | tile shapes for reading (0-3 are q4e's) |
+| `MG_GEMM=0..5` | 4 | tile shapes of `k_gemm` (0-3 are q4e's), with `MG_PF3=0` |
 | `MG_READ_POWER` | off | `185:1024`: 185 W while a read of 1024+ tokens runs (above) |
 
 Tried and left off:
 
 | Switch | What it does | Result |
 |---|---|---|
-| `MG_FOLD` | the f16 -> f32 folds of reading | +1.5 %, not the same bits |
+| `MG_FOLD` (with `MG_PF3=0`) | the f16 -> f32 folds of `k_gemm` | +1.5 %, not the same bits |
 | `MG_PF_HALF=1` (with `MG_LR=0`) | reading's f16 sums over a whole row | +5.5 % at 3.6k, but 8 times the product's error (1.1e-3 -> 8.4e-3) and KL 0.00128 -> 0.00164 |
 | `MG_PF_HALF=2\|3` | cuBLAS HGEMM for the large matrices / for all | 0.5-3 % slower: `k_gemm` is f16 already |
 | `MG_SEND=1` | the producers send their rows to the other card themselves | slower |
@@ -270,7 +312,7 @@ Other switches:
 
   | Variant | TFLOPS |
   |---|---|
-  | the engine's `k_gemm` | 10.3-10.8 |
+  | `k_gemm` | 10.3-10.8 |
   | the same loop without Q4_K decoding and without f32 folds | 11.0-11.2 |
   | cuBLAS HGEMM, all f16 (qkvg / gu / down) | 7.7 / 11.0 / 11.55 |
   | cuBLAS with f32 accumulation | 5.0-6.5 |

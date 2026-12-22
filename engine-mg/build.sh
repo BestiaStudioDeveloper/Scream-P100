@@ -21,7 +21,7 @@ steps() {
   else
     mkdir -p "$W/k"; cd "$W/k"
     nvcc $F --keep --keep-dir "$W/k" --dryrun -c -o "$W/mg.o" "$D/src/mg.cu" 2>&1 | sed -n 's/^#\$ //p' > "$W/steps.sh"
-    awk -v py="$PY" -v fix="$D/tools/sassfix.py" -v names="${MG_SASSFIX_KERNELS:-DenseKTILb1,k_fa}" '
+    awk -v py="$PY" -v fix="$D/tools/sassfix.py" -v names="${MG_SASSFIX_KERNELS:-DenseKTILb1,k_gemm3,k_fa}" '
       /^[A-Za-z_][A-Za-z_0-9]*=/ { p = index($0, "="); v = substr($0, p + 1); gsub(/"/, "\\\"", v); print "export " substr($0, 1, p) "\"" v "\""; next }
       { print $0 " || exit 1" }
       /(^|[ \/"])ptxas / { if (match($0, /-o "[^"]+\.cubin"/)) { c = substr($0, RSTART + 4, RLENGTH - 5); print py " " fix " \"" c "\" \"" c ".fix\" " names " && mv \"" c ".fix\" \"" c "\" || exit 1" } }

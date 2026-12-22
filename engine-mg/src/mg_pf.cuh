@@ -228,6 +228,10 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
 
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
 
+}  // namespace mg
+#include "mg_pf3.cuh"
+namespace mg {
+
 // MG_PF_HALF (21 Dec, lossy, off by default): reading's products with f16 sums for the whole row, as engine-m5n's M5N_PF_HALF
 // (cuBLAS Hgemm; m5n's path was f32 before it, +13-18 % reading). Our k_gemm is f16 already (HFMA2, f16 sums of 64 columns, then
 // f32), so here only the f32 folds go:
@@ -333,6 +337,7 @@ inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, fl
         gemm_half(W, M, nb, X, T, Y, ldy, st);
         return;
     }
+    if (g_il && gemm3(W, M, nb, X, T, Y, ldy, st)) return;
     if (g_il) {
         // tiles of 128 tokens; a rest of up to 64 in tiles of its size (22 Dec: a tile costs the same however many of its tokens are real,
         // so 175 tokens cost 256). The same bits in every tile

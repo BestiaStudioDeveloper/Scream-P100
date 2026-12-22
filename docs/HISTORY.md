@@ -104,6 +104,20 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (night):** 🔆 **Muse Glimmer 1.5 reads 5 % faster.** At 125 W, the builds in turn: 3,635 tokens 414-423 -> 433-440 tok/s,
+  32,715 tokens 379 -> 401. Through the server with the opt-in 185 W while reading: 4,043 tokens 460 -> 486, 30,543 tokens 428 -> 455,
+  98,353 tokens 376 -> 405.
+  - **The product.** `k_gemm3` does the work of `k_gemm` with fewer instructions around the multiply-adds: the row length is a template
+    parameter, so a step's loads take ~15 integer instructions instead of ~70; the two f16 halves of a sum meet in one `HADD2.F32`; and
+    a shorter Q4_K decoder uses the masked nibbles as f16 subnormals. That decoder overflows where a block's scale is above 0.0624: two blocks of
+    the model have one, their matrix is found at load and keeps the plain decoder.
+  - **Attention.** `k_fa2` was up to 17 % faster alone, but gave next to nothing in the engine.
+  - **Not the same bits, the same quality.** On 57,344 positions of seven texts (prose and code) the text's own next token is
+    as likely as before (mean change +0.00002 nats) and the top token is the same on 99.8 %. The KL against llama.cpp is 0.00129
+    (0.00128 before), seven conversations that go back read as a new prompt, and two facts hidden in 98k tokens are found.
+  - **A bug the speed tests did not show.** An earlier version staged the last 1-64 tokens of a chunk in the wrong order. Texts whose length is a
+    multiple of 128 never go through those tiles; only the next token of a 3,635-token prompt gave it away. The check is now eight prompts
+    that leave 2 to 107 tokens over, which run all three tile sizes.
 - **22 Dec 2026 (late evening):** 🌀 **Mistral 5 Nano reads at 1,490 tok/s, in FP16 by default.** At 125 W, from empty expert slots: 33,577 tokens 1,440 -> 1,490 tok/s, 4,198 tokens 1,070 -> 1,100, a
   223,936-token document 173 -> 168 s, a 459,080-token one 6.8 -> 6.6 min, with half the deviation from FP32 of this afternoon's opt-in FP16 read. FP32 is now the switch (`M5N_PF_HALF=0`), with the bits it had
   (4,198 tokens 780 -> 810 tok/s, 33,577 tokens 980 -> 990).

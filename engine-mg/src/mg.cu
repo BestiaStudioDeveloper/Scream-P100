@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "mg_pf.cuh"
+#include "mg_fa2.cuh"
 #include "mg_lr.cuh"
 #include "mg_df2.cuh"
 #include "mg_wattn.cuh"
@@ -167,15 +168,19 @@ static void up_mat(Card& K, Mat& m, const uint8_t* h) {
     }
     if (m.rows % 32) throw std::runtime_error("mg: a matrix's rows are not whole groups of 32");
     std::vector<uint8_t> t(bytes);
-    const int ng = m.rows / 32, nt = 4;
+    constexpr int nt = 4;
+    const int ng = m.rows / 32;
     const size_t gb = (size_t) 32 * m.nb * QB;
     std::vector<std::thread> th;
+    float sm[nt];
     for (int i = 0; i < nt; ++i)
         th.emplace_back([&, i]() {
             const int a = (int) ((int64_t) ng * i / nt), b = (int) ((int64_t) ng * (i + 1) / nt);
             to_il32(h + gb * a, 32 * (b - a), m.nb, t.data() + gb * a);
+            sm[i] = q4k_scmax(h + gb * a, (size_t) 32 * (b - a) * m.nb);
         });
     for (auto& x : th) x.join();
+    wide_add(m.d, bytes, *std::max_element(sm, sm + nt));
     CK(cudaMemcpy(m.d, t.data(), bytes, cudaMemcpyHostToDevice));
 }
 // rows [r0, r0 + nr) of a Q4_K matrix
@@ -254,12 +259,12 @@ static void load_card(Model& M, int c) {
     K.onorm = up_f32(K, g.t("output_norm.weight"));
     const size_t T = std::max((size_t) M.tmax, (size_t) WMAX * 6);   // (a window's column parts lie in the chunk's buffers)
     K.x = falloc(K, T * N), K.xa = falloc(K, T * N), K.qkvg = falloc(K, T * QKVG), K.o = falloc(K, T * QC), K.part = falloc(K, T * N);
-    K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? WMAX : 1) * VH), K.am = falloc(K, 2 * WMAX);
+    K.gu = falloc(K, T * 2 * FFC), K.apart = falloc(K, M.apart_floats()), K.logits = falloc(K, (size_t) (g_il ? WMAX : 1) * VH), K.am = falloc(K, 4 * WMAX);
     if (g_il) {
         K.lx.xh = (uint4*) dalloc(K, (size_t) WMAX * NBD * 32 * 16);
         K.lx.ssn = falloc(K, (size_t) WMAX * NBD * 8), K.lx.un = falloc(K, WMAX);
     }
-    K.xa16 = halloc(K, T * N), K.o16 = halloc(K, T * QC), K.h16 = halloc(K, T * FFC);
+    K.xa16 = halloc(K, (T + 128) * N), K.o16 = halloc(K, (T + 128) * QC), K.h16 = halloc(K, (T + 128) * FFC);   // + 128: k_gemm3 reads whole tiles
     K.dtok = (int*) dalloc(K, 64);
     K.dinbox = falloc(K, (size_t) XSLOTS * T * N);
     for (auto& e : K.evx) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
@@ -646,8 +651,8 @@ struct Engine {
             else k_attn_part<1><<<dim3(S, 1), AT, 0, K.st>>>(K.qkvg, QKVG, 1, L.K, L.V, L.cap, pos0, window, S, scale, K.apart, dtok);
             k_attn_comb<<<dim3(1, QHC), HD, 0, K.st>>>(K.apart, S, K.qkvg, QKVG, K.o, nullptr);
         } else {
-            if (fa) {   // MG_FA=1 (default): the FlashAttention-style f16 kernel, gate included
-                k_fa<<<cdiv(T, 4), FT, 0, K.st>>>(K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, window, scale, K.o16);
+            if (fa) {   // MG_FA (default 3): the FlashAttention-style f16 kernels, gate included
+                fa_launch(fa, K.qkvg, QKVG, T, L.K, L.V, L.cap, pos0, window, scale, K.o16, K.st);
                 return;
             }
             const int G = cdiv(T, 2);
@@ -710,7 +715,7 @@ struct Engine {
         float* x = K.x + (size_t) need * N;
         gemm_q4k(L.qkvg.d, L.qkvg.rows, L.qkvg.nb, X, n, K.qkvg, QKVG, K.st);
         k_qk<<<dim3(QHC + 1, n), HD, 0, K.st>>>(K.qkvg, QKVG, L.qn, L.kn, pos0 + need, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr);
-        k_fa<<<cdiv(n, 4), FT, 0, K.st>>>(K.qkvg, QKVG, n, L.K, L.V, L.cap, pos0 + need, win, 1.f / sqrtf((float) HD), K.o16);
+        fa_launch(fa, K.qkvg, QKVG, n, L.K, L.V, L.cap, pos0 + need, win, 1.f / sqrtf((float) HD), K.o16, K.st);
         xjoin_dma(K, c, n, L.pa, L.fn, nullptr, K.xa16, &L.o, K.o16, x);
         gemm_q4k(L.gu.d, L.gu.rows, L.gu.nb, K.xa16, n, K.gu, 2 * FFC, K.st);
         k_swiglu16<<<cdiv(n * FFC, 256), 256, 0, K.st>>>(K.gu, K.h16, n);
@@ -763,7 +768,7 @@ struct Engine {
                 k_qk<<<dim3(QHC + 1, n), HD, 0, st>>>(qk, QKVG, L.qn, L.kn, pos0 + t0, L.swa ? 1 : 0, M.rope_base, L.K, L.V, L.cap, nullptr);
                 if (s == 0) CK(cudaEventRecord(K.hk[0], st));
                 else CK(cudaStreamWaitEvent(st, K.hk[0], 0));
-                k_fa<<<cdiv(n, 4), FT, 0, st>>>(qk, QKVG, n, L.K, L.V, L.cap, pos0 + t0, win, scale, o);
+                fa_launch(fa, qk, QKVG, n, L.K, L.V, L.cap, pos0 + t0, win, scale, o, st);
                 half_join(K, c, s, t0, n, L.o, o, L.pa, L.fn);
             }
             for (int s = 0; s < 2; ++s) {
@@ -833,7 +838,7 @@ struct Engine {
     // MG_GRAPH=1: one token = one CUDA graph a card (captured at the first); off: no gain measured (20 Dec: 44.79 vs 44.74 tok/s)
     int graphs = env("MG_GRAPH") ? std::atoi(env("MG_GRAPH")) : 0;
     int ahg = env("MG_AHG") ? std::atoi(env("MG_AHG")) : 4;   // writing's attention: the 16 heads in 1, 2 or 4 groups of blocks (20 Dec evening, the same bits)
-    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 1;   // reading's attention: 1 k_fa (f16, 20 Dec), 0 k_attn_part<2> + k_attn_comb (f32)
+    int fa = env("MG_FA") ? std::atoi(env("MG_FA")) : 3;   // reading's attention: 3 k_fa2 (fa_launch, 22 Dec), 1 k_fa (f16, 20 Dec), 0 k_attn_part<2> + k_attn_comb (f32)
     void forward(int c, int pos0, int T, int need = -1) {
         Card& K = M.cards[c];
         CK(cudaSetDevice(c));
@@ -868,6 +873,33 @@ struct Engine {
         CK(cudaMemcpyAsync(am[K.c], K.am, 8, cudaMemcpyDeviceToHost, K.st));
         if (dump) CK(cudaMemcpyAsync(hlog + (size_t) VH * K.c, K.logits, (size_t) VH * 4, cudaMemcpyDeviceToHost, K.st));
     }
+    // --nll: the chunk's T tokens (their outputs in xa, from run with dump_lo 0): how well each predicts the text's own next one. 3 floats a
+    // token: -log p of it, the top token, itself (as engine-m5n's M5N_NLL; ../engine-m5n/tools/nll.py reads both)
+    void nll(const int* next, int T, std::FILE* f) {
+        std::vector<float> r[NC];
+        for (int c = 0; c < NC; ++c) {
+            Card& K = M.cards[c];
+            CK(cudaSetDevice(c));
+            r[c].resize((size_t) T * 4);
+            for (int t = 0; t < T; t += WMAX) {
+                const int n = std::min(WMAX, T - t);
+                lr<0>(K, HEAD, K.out, K.xa + (size_t) t * N, N, n, K.logits, VH);
+                k_softcap<<<cdiv(n * VH, 256), 256, 0, K.st>>>(K.logits, n * VH, M.logit_scale, M.softcap);
+                CK(cudaMemcpyAsync(K.dtok, next + t, (size_t) n * 4, cudaMemcpyHostToDevice, K.st));
+                k_nll<<<n, 256, 0, K.st>>>(K.logits, VH, VH * c, K.dtok, K.am);
+                CK(cudaMemcpyAsync(r[c].data() + (size_t) t * 4, K.am, (size_t) n * 16, cudaMemcpyDeviceToHost, K.st));
+            }
+        }
+        for (int c = 0; c < NC; ++c) {
+            CK(cudaSetDevice(c));
+            CK(cudaStreamSynchronize(M.cards[c].st));
+        }
+        for (int t = 0; t < T; ++t) {
+            const float *a = &r[0][(size_t) t * 4], *b = &r[1][(size_t) t * 4];
+            const float o[3] = {(float) (std::log((double) a[0] + b[0]) + 20. - std::max(a[3], b[3])), a[1] >= b[1] ? a[2] : b[2], (float) next[t]};
+            std::fwrite(o, 4, 3, f);
+        }
+    }
     int argmax() const {
         int i0, i1;
         std::memcpy(&i0, &am[0][1], 4), std::memcpy(&i1, &am[1][1], 4);
@@ -883,9 +915,10 @@ struct Engine {
             return nx;
         }
         set_emb(toks, T);
-        const int need = flog && dump_lo >= 0 ? std::max(0, dump_lo) : final ? T - 1 : T;
+        const int need = dump_lo >= 0 ? std::max(0, dump_lo) : final ? T - 1 : T;
         g_pool.both([&](int c) { forward(c, pos0, T, need); });
         if (need >= T) return -1;
+        if (!flog && dump_lo >= 0) return -1;   // (--nll)
         const int next = argmax();
         if (flog && dump_lo >= 0)
             for (int t = std::max(0, dump_lo); t < T; ++t) {
@@ -1345,7 +1378,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    std::string model, tokf, dump, seqs, featd;
+    std::string model, tokf, dump, seqs, featd, modes, nlld;
+    int rounds = 1;
     std::string drf;   // --drafter GGUF: greedy writing with drafts (through MgServe)
     int judge = 0, winw = 0, wfrom = 0;   // --wfrom P: the first P tokens in chunks, the windows after them   // --win W: the prompt in windows of W (all through k_lr), logits dumped; the bits must not depend on W
     int gen = 0, ctx = 8192, last = 0, chunk = env("MG_CHUNK") ? std::atoi(env("MG_CHUNK")) : 1024;   // 20 Dec: 1024 +2 % (the same bits)
@@ -1359,6 +1393,9 @@ int main(int argc, char** argv) {
         else if (a == "--ctx") ctx = std::stoi(nx());
         else if (a == "--last") last = std::stoi(nx());
         else if (a == "--chunk") chunk = std::stoi(nx());
+        else if (a == "--modes") modes = nx();
+        else if (a == "--nll") nlld = nx();
+        else if (a == "--rounds") rounds = std::stoi(nx());
         else if (a == "--drafter") drf = nx();
         else if (a == "--judge") judge = std::stoi(nx());
         else if (a == "--win") winw = std::stoi(nx());
@@ -1392,7 +1429,7 @@ int main(int argc, char** argv) {
         }
         if (!seqs.empty()) return feat_main(M, seqs, featd);
         std::vector<int> toks;
-        {
+        if (modes.empty()) {
             std::FILE* f = std::fopen(tokf.c_str(), "rb");
             if (!f) throw std::runtime_error("cannot open " + tokf);
             int v;
@@ -1401,6 +1438,59 @@ int main(int argc, char** argv) {
         }
         Engine E(M);
         if (!drf.empty()) return draft_main(M, E, drf, {toks}, gen, dump);
+        if (!modes.empty()) {
+            // --modes "PF3:FA PF3:FA ..." (reading's product and attention, MG_PF3 and MG_FA) on every file of --tokens A,B,... in one run: the time, the
+            // last token's argmax and a check sum of its logits; with --nll DIR also DIR/<file>.<mode number>.nll. --rounds R: all modes R times
+            std::vector<std::pair<int, int>> md;
+            for (size_t i = 0; i < modes.size();) {
+                size_t e = modes.find(' ', i);
+                if (e == std::string::npos) e = modes.size();
+                int a = 0, b = 1;
+                if (std::sscanf(modes.substr(i, e - i).c_str(), "%d:%d", &a, &b) >= 1) md.push_back({a, b});
+                i = e + 1;
+            }
+            std::vector<float> lg((size_t) VOCAB);
+            for (size_t i = 0; i < tokf.size();) {
+                size_t e = tokf.find(',', i);
+                if (e == std::string::npos) e = tokf.size();
+                const std::string fn = tokf.substr(i, e - i), nm = fn.substr(fn.find_last_of('/') + 1);
+                i = e + 1;
+                std::FILE* f = std::fopen(fn.c_str(), "rb");
+                if (!f) throw std::runtime_error("cannot open " + fn);
+                std::vector<int> t;
+                for (int v; std::fread(&v, 4, 1, f) == 1;) t.push_back(v);
+                std::fclose(f);
+                for (int rd = 0; rd < rounds; ++rd)
+                    for (size_t k = 0; k < md.size(); ++k) {
+                        g_pf3 = md[k].first, E.fa = md[k].second;
+                        std::FILE* fo = nlld.empty() ? nullptr : std::fopen((nlld + "/" + nm + "." + std::to_string(k) + ".nll").c_str(), "wb");
+                        const int n = (int) t.size() - (fo ? 1 : 0);
+                        double s = 0;
+                        int next = -1;
+                        for (int p = 0; p < n;) {
+                            const int T = std::min(M.tmax, n - p);
+                            const double t0 = now_s();
+                            next = E.run(t.data() + p, T, p, fo ? 0 : -1, nullptr, p + T >= n);
+                            s += now_s() - t0;
+                            if (fo) E.nll(t.data() + p + 1, T, fo);
+                            p += T;
+                        }
+                        unsigned long long h = 1469598103934665603ull;
+                        if (fo) std::fclose(fo);
+                        else {
+                            for (int c = 0; c < NC; ++c) {
+                                CK(cudaSetDevice(c));
+                                CK(cudaMemcpy(lg.data() + (size_t) VH * c, M.cards[c].logits, (size_t) VH * 4, cudaMemcpyDeviceToHost));
+                            }
+                            const unsigned* u = (const unsigned*) lg.data();
+                            for (int q = 0; q < VOCAB; ++q) h = (h ^ u[q]) * 1099511628211ull;
+                        }
+                        std::fprintf(stderr, "mode %d:%d %s: %d tokens in %.2f s = %.1f tok/s, next %d, logits %016llx\n", md[k].first, md[k].second, nm.c_str(), n, s, n / s, next, fo ? 0ull : h);
+                        fa_report();
+                    }
+            }
+            return 0;
+        }
         std::FILE* flog = dump.empty() ? nullptr : std::fopen((dump + "/logits.bin").c_str(), "wb");
         const int n = (int) toks.size();
         const int dfrom = flog ? (last > 0 ? std::max(0, n - last) : 0) : n;   // the first position whose logits are dumped
@@ -1424,6 +1514,7 @@ int main(int argc, char** argv) {
         }
         const double tg = now_s();
         std::fprintf(stderr, "mg: prompt of %d tokens in %.2f s (%.1f tok/s)\n", n, tg - tp, n / (tg - tp));
+        fa_report();
         if (flog) std::fclose(flog);
         pf_half_report();
         std::vector<int> out;

@@ -1216,8 +1216,11 @@ __global__ void __launch_bounds__(256) k_mv_bf16x4(const uint16_t* __restrict__ 
 // 20 Dec (night): k_router's picks, order and weights without its 10 block-wide rounds: each warp its own 10 best in order (the
 // same comparison: the larger value, then the lower index), then warp 0 merges the 16 x 10 candidates in 10 rounds. The global 10
 // best are among the warps' 10 best, so the picks and their order are k_router's; the weights' tail is its code.
-__global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
-                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel) {
+// tab (21 Dec night, k_router3): the layer's row of the host's slot table (mapped memory: each expert's VRAM slot or -1); each
+// pick's slot and whether it is missing go to dslot / dmiss, so the hits' kernels need no answer from the host
+__device__ __forceinline__ void router2_body(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                             int* __restrict__ sel, float* __restrict__ wsel, int* hsel, const volatile int* tab,
+                                             int* dslot, int* dmiss) {
     constexpr int NW = NE / 32, NC = NW * TK, PL = (NC + 31) / 32;
     __shared__ float cv[NC];
     __shared__ int ci[NC];
@@ -1265,6 +1268,10 @@ __global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit,
     }
     __syncthreads();
     if (t < TK) pw[t] = sigm(logit[pick[t]]);
+    if (tab && t < TK) {
+        const int sl = tab[pick[t]];
+        dslot[t] = sl < 0 ? 0 : sl, dmiss[t] = sl < 0;
+    }
     __syncthreads();
     if (t == 0) {
         float s = 0.f;
@@ -1277,6 +1284,15 @@ __global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit,
         }
         __threadfence_system();
     }
+}
+__global__ void __launch_bounds__(NE) k_router2(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel) {
+    router2_body(logit, bias, scale, sel, wsel, hsel, nullptr, nullptr, nullptr);
+}
+__global__ void __launch_bounds__(NE) k_router3(const float* __restrict__ logit, const float* __restrict__ bias, float scale,
+                                                int* __restrict__ sel, float* __restrict__ wsel, int* hsel, const volatile int* tab,
+                                                int* dslot, int* dmiss) {
+    router2_body(logit, bias, scale, sel, wsel, hsel, tab, dslot, dmiss);
 }
 // k_mv_bf16x4's sums (the same bits) with x through L1 and the loop unrolled 8 deep
 __global__ void __launch_bounds__(256) k_mv_bf16x4b(const uint16_t* __restrict__ W, int ncols, int nrows, const float* __restrict__ x,
@@ -1312,6 +1328,18 @@ __device__ __forceinline__ float nib_f32(uint32_t w) {
     const uint32_t sgn = P <= 28 ? (w << (28 - P)) & 0x80000000u : (w >> (P - 28)) & 0x80000000u;
     return __uint_as_float(mag | sgn);
 }
+// 21 Dec night: shifts run at half rate on Pascal and nib_f32 needs two a nibble. Moving all signs of a word next to where their
+// magnitudes need them first (one shift, two bit selects) leaves about one shift a nibble (DEC 2: the f32 bits of DEC 1; the bits around
+// them are masked last). bench/mb_up.cu, 10 picks at 125 W: UP 42.8 -> 36.9 us, DOWN 42.6 -> 33.8 (4 rows a warp), the same bits
+__device__ __forceinline__ uint32_t bsel(uint32_t m, uint32_t a, uint32_t b) { return (a & m) | (b & ~m); }
+__device__ __forceinline__ void nib8_f32(uint32_t w, float (&v)[8]) {
+    constexpr uint32_t KM = 0x81C00000u;
+    const uint32_t t = w << 6, a = bsel(0x22002200u, t, w), b = bsel(0x00220000u, t, w);
+    v[0] = __uint_as_float((a << 22) & KM), v[1] = __uint_as_float((a << 18) & KM);
+    v[2] = __uint_as_float((b << 14) & KM), v[3] = __uint_as_float((b << 10) & KM);
+    v[4] = __uint_as_float((a << 6) & KM), v[5] = __uint_as_float((a << 2) & KM);
+    v[6] = __uint_as_float((uint32_t) ((int) (w << 4) >> 6) & KM), v[7] = __uint_as_float((uint32_t) ((int) w >> 6) & KM);
+}
 template <int DEC>
 __device__ __forceinline__ float mx_dot_reg(const uint4 q, uint32_t e, const float (&x)[32]) {
     const uint32_t wv[4] = {q.x, q.y, q.z, q.w};
@@ -1319,7 +1347,12 @@ __device__ __forceinline__ float mx_dot_reg(const uint4 q, uint32_t e, const flo
 #pragma unroll
     for (int b = 0; b < 4; ++b) {
         const uint32_t w = wv[b];
-        if (DEC == 0) {
+        if (DEC == 2) {
+            float v[8];
+            nib8_f32(w, v);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) s = fmaf(v[2 * i], x[4 * b + i], s), s = fmaf(v[2 * i + 1], x[4 * b + i + 16], s);
+        } else if (DEC == 0) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const uint32_t byte = (w >> (8 * i)) & 0xff;
@@ -1346,7 +1379,7 @@ __device__ __forceinline__ void load_x32(float (&x)[32], const float* __restrict
         const float4 v = __ldg((const float4*) p + i);
         x[4 * i] = v.x, x[4 * i + 1] = v.y, x[4 * i + 2] = v.z, x[4 * i + 3] = v.w;
     }
-    if (DEC == 1)
+    if (DEC == 1 || DEC == 2)
 #pragma unroll
         for (int i = 0; i < 32; ++i) x[i] *= 0x1p100f;
 }

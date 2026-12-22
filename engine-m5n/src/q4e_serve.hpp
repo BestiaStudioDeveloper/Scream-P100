@@ -49,6 +49,8 @@ public:
     virtual int max_context() const = 0;
     virtual bool is_eos(int tok) const = 0;
     // the most tokens verify() takes (1: no drafts are checked)
+    // 21 Dec night (engine-m5n): the engine's own draft policy (context ids, room -> drafts); empty: default_drafts
+    virtual std::function<std::vector<int>(const std::vector<int>&, int)> own_drafts(int /*lookup*/) { return nullptr; }
     virtual int max_window() const = 0;
 
     // the tokens the engine holds: positions 0 .. size() - 1 are read (their K/V rows and recurrent states)

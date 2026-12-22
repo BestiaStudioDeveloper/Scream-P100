@@ -736,7 +736,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
     Output o{out, {}};
     auto inp = std::make_shared<Input>();   // the reader may outlive serve() (it waits on stdin)
     std::thread([inp, &in] { inp->run(in); }).detach();
-    const DraftHook drafts = default_drafts(e, a);
+    const DraftHook own = e.own_drafts(a.lookup), drafts = own ? own : default_drafts(e, a);
     const int nbatch = e.batch_slots();
     // drafts in the batch slots' windows (Q4E_BATCH_DRAFTS=0: one token a slot, as before 6 Dec)
     const bool bdrafts = nbatch > 1 && e.batch_drafts() && (a.spec > 0 || a.lookup > 0) &&

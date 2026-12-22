@@ -220,6 +220,7 @@ struct Pf {   // phase 3 (19 Dec): a chunk's buffers on one card (M5N_CHUNK toke
     cudaStream_t cps{};          // 21 Dec: the sliced exchange's peer copies (gemm_xchg)
     cudaEvent_t ev_s[8]{};       // a GEMM slice done
     unsigned xk = 0;          // the chunk exchanges so far (the receive buffer: xk % 2)
+    float* h_xchg[2]{};       // pinned host bounce buffers when !M.p2p
 };
 
 struct Win {   // phase 4 (19 Dec): a verify window's rows on one card (up to TWMAX tokens)
@@ -300,6 +301,7 @@ struct Model {
     int ctx = 8192;
     Card cards[NC];
     Shared X{};
+    bool p2p = false;
     const uint16_t* emb = nullptr;   // token_embd in the mapping
     const uint8_t* emb8 = nullptr;   // 21 Dec: the re-upload's Q8_0 token table (rows of N / 32 blocks of 34 bytes), widened exactly
     void emb_f32(int tok, float* d) const {
@@ -769,6 +771,7 @@ static void setup_x8(Model& M) {
         K.X8.cnt = (unsigned*) dalloc(K, 64);
         CK(cudaMemset(K.X8.cnt, 0, 64));
     }
+    M.p2p = p2p;
     std::fprintf(stderr, "m5n: exchange %s%s%s\n", p2p ? "card to card (P2P)" : "through mapped host memory", why.empty() ? "" : ": ",
                  why.c_str());
 }
@@ -1465,8 +1468,20 @@ struct Engine {
         Pf& P = K.pf;
         const int c = K.c, o = 1 - c, b = (int) (P.xk % 2);
         Card& O = M.cards[o];
+        const size_t bytes = (size_t) T * n * 4;
+        if (!M.p2p) {
+            float* local_recv = lat ? P.lrecv[b] : P.recv[b];
+            CK(cudaMemcpyAsync(P.h_xchg[b], mine, bytes, cudaMemcpyDeviceToHost, K.st));
+            CK(cudaStreamSynchronize(K.st));
+            bar.wait(NC);
+            CK(cudaMemcpyAsync(local_recv, O.pf.h_xchg[b], bytes, cudaMemcpyHostToDevice, K.st));
+            CK(cudaStreamSynchronize(K.st));
+            bar.wait(NC);
+            ++P.xk;
+            return local_recv;
+        }
         float* dst = lat ? O.pf.lrecv[b] : O.pf.recv[b];
-        CK(cudaMemcpyPeerAsync(dst, o, mine, c, (size_t) T * n * 4, K.st));
+        CK(cudaMemcpyPeerAsync(dst, o, mine, c, bytes, K.st));
         CK(cudaEventRecord(P.ev_x[b], K.st));
         bar.wait(NC);
         CK(cudaStreamWaitEvent(K.st, O.pf.ev_x[b], 0));
@@ -1480,7 +1495,7 @@ struct Engine {
     // (checked: the same logits). Returns where the other card's partials landed on this card
     int xs = 2;   // M5N_XS: slices of a chunk (1: one GEMM, then xchg_pf as before); 21 Dec: 2 (chunks of 2048) keeps the bits
     const float* gemm_xchg(Card& K, const Mat16& W, const float* X, int ldx, int T, float* Y, float beta) {
-        if (xs <= 1 || T < 2 * 1024) {   // slices of 1024 tokens or more: cuBLAS takes the same kernel as for 2048 (the same bits; smaller ones differ)
+        if (!M.p2p || xs <= 1 || T < 2 * 1024) {   // no P2P or slices < 1024: fall back to single GEMM + xchg_pf
             gemm(K, W, X, ldx, T, Y, N, beta);
             return xchg_pf(K, Y, T, N, false);
         }
@@ -1754,7 +1769,7 @@ struct Engine {
                     gemm(K, b.iqb, iqx, N, T, P.iq, IH * ID);
                     gemm_f32(K, b.iproj, IH, N, P.xa, N, T, P.iw, IH);
                     int ra = std::max(0, ITOP - p0), rb = T;   // this card's rows of lists
-                    const bool split = idx_split > 0 && p0 >= idx_split && T - ra >= 2;
+                    const bool split = M.p2p && idx_split > 0 && p0 >= idx_split && T - ra >= 2;
                     if (split) (c == 0 ? rb : ra) = ra + (T - ra) / 2;
                     for (int t0 = ra; t0 < rb; t0 += P.nq) {
                         const int nq = std::min(P.nq, rb - t0), nmax = p0 + t0 + nq;
@@ -2357,6 +2372,7 @@ static void alloc_pf(Model& M, int c, int TC) {
     CK(cudaHostAlloc((void**) &P.h_rows, T * TK * 4, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**) &P.h_ofs, (NE + 1) * 4, cudaHostAllocPortable));
     CK(cudaHostAlloc((void**) &P.h_base, NE * sizeof(void*), cudaHostAllocPortable));
+    for (int i = 0; i < 2; ++i) CK(cudaHostAlloc((void**) &P.h_xchg[i], (size_t) T * N * 4, cudaHostAllocPortable));
     {
         const size_t nu = T * TK / 8 + NE + 1, nd = T * TK / 4 + NE + 1;
         P.d_tup = (PfTile*) dalloc(K, nu * sizeof(PfTile)), P.d_tdn = (PfTile*) dalloc(K, nd * sizeof(PfTile));

@@ -104,6 +104,12 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026:** 🤝 **Four P100s on `main`, opt-in** (Leachman-p100, #79): the four-card proof of concept for Flash-Next
+  (`build.sh --4x`; KaneQuah, itsskin and Kenzu's work on branch `poc-4x-p100`) applies to today's engine. `engine/` and
+  `CMakeLists.txt` are untouched and `build.sh` makes the same cmake calls without `--4x`. We have two cards: both splits
+  (`FF4X=64` and `32`) build here, the runs are the owners'. On 146 greedy requests four cards score as two do; the answers part
+  after a median of 37 tokens, because each card's partial sum is rounded to fp16 before the cards add them
+  ([docs/POC-4X.md](POC-4X.md)).
 - **21 Dec 2026 (late night):** 🤝 **q4e on Kepler** (technomonkey58, [#75](https://github.com/Megla123/Scream-P100/pull/75)):
   `ARCH=sm_35` builds q4e with CUDA 11.8 and g++ up to 11 for two Quadro K6000 12 GB: the Titan Xp build's f32 prompt path,
   f32 stand-ins for `__hadd2` / `__hmul2` / `__hsub2` below sm_37, and 11.x's `cudaGraphInstantiate`. Qwen4-35B-A3B

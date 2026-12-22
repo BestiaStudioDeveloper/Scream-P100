@@ -1,14 +1,14 @@
-# Four Tesla P100 behind one PCIe switch: an unverified proof of concept
+# Four Tesla P100: a proof of concept (`build.sh --4x`)
 
-> **PROOF OF CONCEPT, run on two machines by their owners.** We have two P100 and have not run it ourselves. KaneQuah ran it on four
+> **PROOF OF CONCEPT, run on three machines by their owners.** We have two P100 and have not run it ourselves. KaneQuah ran it on four
 > P100 behind a PEX8748 on a chipset x4 ([issue #1](https://github.com/Megla123/Scream-P100/issues/1)): with the fixes from that run, his
 > `ff64_patch.py`, `FNX_PEER_IOMMU_TRUST` and `prompt_peer_patch.py`, IQ3_S's first-token logits matched llama.cpp and our
 > two-card engine, and it wrote as fast as our two cards ("Measured on four cards" below). itsskin ran it on a dual-socket
 > X99 board with the four cards on the processors' own lanes ([issue #23](https://github.com/Megla123/Scream-P100/issues/23)):
 > 28 % faster fresh writing and 55 % faster edits than two cards on the same machine, and UD-Q4_K_XL at 256k in 96 GB of RAM
-> at 83.8 tok/s fresh. With that file the even split's (`FF4X=32`) first-token logits are bit-identical to the default's, and
-> four cards give the two-card engine's top token on four of four prompts, KL at most 0.053 ("A second machine" below). Not
-> checked: the 512k profile. The two-card build is unchanged: `engine/`
+> at 83.8 tok/s fresh ("A second machine" below). Leachman-p100 brought it onto `main`
+> ([#79](https://github.com/Megla123/Scream-P100/pull/79)) and ran 146 greedy requests: four cards score as two do, but the
+> answers part after a median of 37 tokens ("A third machine" below). The two-card build is unchanged: `engine/`
 > is not touched and `bash build.sh` passes the same values as before. If you run it, "Checking this version" says what
 > helps most.
 
@@ -96,8 +96,9 @@ IQ3_S run above and the two-card run he compared with:
 | reading 2k to 20k tokens, seven prompts | 631 to 1,107 | 700 to 1,148 | 537 to 877 |
 
 On the same four cards the Q4 file writes fresh text 5 % faster than IQ3_S, edits 22 to 33 % slower and reads about 4 %
-slower. This branch is cut from `main` of 19 Nov, so the four-card build has none of the UD-Q4_K_XL writing work `main` got
-later; with it our two cards do 55.5, 67.6 / 71.5 and 958 (`main`'s README, the 30 Nov settings).
+slower. The build was cut from `main` of 19 Nov, so it had none of the UD-Q4_K_XL writing work `main` got
+later; with it our two cards do 55.5, 67.6 / 71.5 and 958 (`main`'s README, the 30 Nov settings). Since 22 Dec the patches
+apply to `main`'s engine, so a build has that work; these numbers were not taken again.
 
 First-token logits with UD-Q4_K_XL
 ([his report of 3 Dec](https://github.com/Megla123/Scream-P100/issues/23#issuecomment-7386110906)): the four requests of
@@ -109,11 +110,41 @@ engine start for each run, temperature 0, compared with `engine-4x/compare_logit
 | four cards, `FF4X=32` against `FF4X=64` | 4 of 4 | 0.0000 | 0 |
 | two cards (`strata-split-2` on the x16 pair) against four (`FF4X=64`) | 4 of 4 | 0.85 to 1.96 | 0.0004 to 0.053 |
 
-The even split gives the default split's logits bit for bit. With UD-Q4_K_XL it writes as fast as the default (85.4
+In this run the even split gave the default split's first-token logits bit for bit; on a third machine it did not (below).
+With UD-Q4_K_XL it writes as fast as the default (85.4
 against 85.3 tok/s fresh) and reads 1 to 2.6 % faster (1,162 against 1,154 tok/s on the 38.9k-token prompt). Four cards
 against two are not bit-equal and are not expected to be: four cards round four fp16 addends where two cards round two.
 The top token is the same on all four prompts. This is the first time that pair has been put in numbers, so whether
 rounding accounts for all of the difference is not established.
+
+## A third machine (Leachman-p100)
+
+Leachman-p100's machine ([#79](https://github.com/Megla123/Scream-P100/pull/79)): a dual-socket Supermicro X9DRi-LN4+ (2 x Xeon
+E5-2697 v2, no AVX2), four Tesla P100 16 GB, two on Gen3 x16 and two on Gen3 x8 behind a PEX 8748, 256 GB of DDR3, 150 W a card,
+the host exchange (no peer access across the sockets). Unsloth's UD-Q4_K_XL at 256k, 146 greedy requests (`bench/coding`,
+`bench/four_tasks.py`, long reads to 34.5k tokens, other languages, a conversation), the whole logits of every written token
+compared up to an answer's first different token:
+
+| Comparison | Answers the same | Tokens' logits bit-identical |
+|---|---:|---:|
+| four cards, `FNX_RING_GRID=80` and `FNX_ROWS_K2560=1` off against on | 115 of 115 | 73,036 of 73,036 |
+| four cards, `FNX_EXPERT_RAM_GIB` 27 against 36 (`FF4X=32`) | 115 of 115 | 70,589 of 70,589 |
+| four cards, `FF4X=64` against `FF4X=32` | 16 of 112 | 0 of 16,272 |
+| four cards (`FF4X=64`) against two | 20 of 112 | 0 of 14,909 |
+
+So a build repeats itself to the bit, and where the experts live changes nothing; how the FF columns are cut does. Each card's
+partial sum is rounded to fp16 before the cards add them, and another cut makes other partial sums. The first token is the same
+in 101 of 112 answers between the two splits and in 103 of 112 between four cards and two, and the answers part after a median
+of 37 tokens in both. itsskin's pair of splits above came out bit-identical on four first tokens; why is not known.
+
+The scores do not move (one run each):
+
+| | Two cards | Four, `FF4X=64` | Four, `FF4X=32` |
+|---|---:|---:|---:|
+| functions, hidden tests | 43 / 45 | 44 / 45 | 43 / 45 |
+| edits | 26 / 26 | 26 / 26 | 26 / 26 |
+| English questions | 16 / 16 | 16 / 16 | 16 / 16 |
+| four reasoning tasks | 4 / 4 | 4 / 4 | 4 / 4 |
 
 ## What limits this machine
 
@@ -171,8 +202,8 @@ cards); our P100 additions assumed two in three places, and four cards need two 
    end. `rows_tail_patch.py` adds the check; with 64-column slices it is always true, so the sums are the same. `FF4X=32 bash
    build.sh --4x` builds the even split (160 each, no `ff64_patch.py`) with that check. On itsskin's machine it was 0.6 to
    8.9 % faster than `FF4X=64` ([#23](https://github.com/Megla123/Scream-P100/issues/23)), since the widest card carries 160
-   columns instead of 192, and its first-token logits were bit-identical to `FF4X=64`'s on four UD-Q4_K_XL prompts ("A
-   second machine" above).
+   columns instead of 192. Its logits are not `FF4X=64`'s: the cards' partial sums cover other columns, so they round
+   differently ("A third machine" above).
 4. **Peer access on NVIDIA (`FNX_PEER`), `peer_patch.py` and `cuda_peer.hpp`.** On AMD the engine already pushes the
    decode windows' sums (`k_ring_a2a_push`) and attention merge (`k_att_merge_a2a`) into the other cards' memory when every
    pair passes a start probe, else it uses the host exchange. These kernels are plain CUDA; only the decision and the
@@ -326,9 +357,9 @@ temperature 0; start the engine fresh for each run, since the conversation cache
 4. `python3 bench/bench.py ...` ([GUIDE.md, "Benchmark and compare"](GUIDE.md#benchmark-and-compare)) for the speeds.
 
 Send back the start of `logs/strata-split-4.log` (the `fnx:` lines), `tune/check.py --cards 4`'s report, the comparison and
-the speeds. itsskin ran both comparisons with UD-Q4_K_XL ("A second machine" above): the even split (`FF4X=32`) is
-bit-identical to the default, and four cards against two give the same top token with a KL of at most 0.053. Still open:
-the 512k profile on four cards, and llama.cpp as a third reference for the difference between two and four cards.
+the speeds. itsskin and Leachman-p100 ran both comparisons with UD-Q4_K_XL (above). Still open: llama.cpp as a third
+reference for the difference between two and four cards with that file, and whether `FF4X=32` still matches `FF4X=64` on
+itsskin's machine past the first token.
 
 ## Credits
 
@@ -344,3 +375,5 @@ the 512k profile on four cards, and llama.cpp as a third reference for the diffe
   [#4](https://github.com/Megla123/Scream-P100/issues/4)).
 - itsskin: the second machine, both FF splits and four cards against two at the same context
   ([#23](https://github.com/Megla123/Scream-P100/issues/23)).
+- Leachman-p100: the patches on `main`'s engine, `ring_grid_patch.py`, the third machine and its 146-request comparison
+  ([#79](https://github.com/Megla123/Scream-P100/pull/79)).

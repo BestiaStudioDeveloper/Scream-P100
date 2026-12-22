@@ -1,6 +1,6 @@
 # The 4-card engine (PROOF OF CONCEPT)
 
-> **PROOF OF CONCEPT, checked on one machine only.** It is built for a machine we do not have: four Tesla P100 16 GB, each on
+> **PROOF OF CONCEPT, run on three machines by their owners.** It is built for a machine we do not have: four Tesla P100 16 GB, each on
 > PCIe 3.0 x8 behind one PCIe switch, the switch on the chipset by PCIe 3.0 x4. KaneQuah ran it on such a machine
 > ([issue #1](https://github.com/Megla123/Scream-P100/issues/1)): with the fixes below, IQ3_S's first-token logits match
 > llama.cpp and our two-card engine. What it is, why, how to check that machine and what he measured:

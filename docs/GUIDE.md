@@ -1800,8 +1800,8 @@ none of them was measured on another machine.
 
   Reading stayed flat with the conversation's size (1,706-1,841 tok/s up to 72k characters). The slower writing may be
   the four-chat profile or the guest's copies through the host's IOMMU; it was not measured apart.
-- **Three or four cards in one engine:** Strata's code has them; this port runs on two (an unverified four-card build is
-  on branch `poc-4x-p100`).
+- **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
+  build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but
   Strata's picture encoder is built for an AVX2 baseline by default; on Sandy Bridge-EP NVIDIA's driver also runs the
   cards at PCIe Gen2 unless told otherwise. `tune/check.py` checks both (next section).

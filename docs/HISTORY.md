@@ -104,6 +104,39 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (night):** 🌀 **Mistral 5 Nano: fast reading as a switch, faster writing, faster FP32 reading.** At 125 W, from
+  empty expert slots, the current upload:
+    - **`M5N_PF_HALF=1`, lossy, off by default.** A P100 runs FP16 at twice its FP32 rate, but only through paired `HFMA2`
+      instructions. A chunk's dense GEMMs go through cuBLAS HGEMM (weights and inputs rounded to FP16 with a scale a matrix), the
+      routed experts through a half2 kernel of our own (`k_moe_half2`, 1.68x the FP32 one), attention and the indexer's scores in
+      half2 too. The router, the indexer's query and GDP's recurrence stay in FP32. 4,198 tokens at 966 tok/s and 33,577 at
+      1,156 (FP32: 718 and 768); a 223,936-token document in 208 s (323), a 459,080-token one in 7.8 min (12.1),
+      the same answers to the two hidden facts.
+    - **Its loss, by text.** Seven real texts of 8,192 tokens (three English, three in a smaller language, one of C++ code),
+      each read both ways, the NLL of the text's own next token at every position: +0.0002 ± 0.0004 (English), +0.0004 ± 0.0004
+      (the smaller language), +0.0005 ± 0.0008 (code), +0.0003 ± 0.0003 over all 57,337. The top token is the same at 98.4 %. A blind
+      judge of 33 pairs of differing answers: 23 equal, FP32 better in 7, fast reading in 3 (within chance, p = 0.34).
+    - **FP32 reading** 713 -> 768 tok/s at 33,577 tokens: groups of 6 chunks instead of 4, the last two groups sharing what
+      is left (a lone last chunk used to wait for its experts more than it computed), one chunk's exchange between the cards
+      hidden behind the next chunk's work (`M5N_LM_PIPE`: 744 -> 774 tok/s, the same bits), and GDP's recurrence in four shorter
+      chains (`k_gdp_core_T3`, 2x: the same sums in another order, so other last bits; `M5N_GDP2=1` gives the earlier ones).
+    - **Writing** 90 -> 94 tok/s with the same logits: dense products with x in shared memory (`k_mvTs`, the fastest of its
+      layouts for each shape), MXFP4 nibbles with one shift instead of two (`nib8_f32`: 10 experts UP 42.8 -> 36.9 us, DOWN
+      42.6 -> 33.8), and the picks already in VRAM launched inside the CUDA graph from a slot table in mapped memory, without
+      waiting for the host (`M5N_MIRROR`).
+    - **Verify windows** with every draft accepted: 4 tokens at once 122 -> 141 tok/s on code, 2 tokens 107 -> 111 (experts for one
+      or two of the window's tokens a tile, the window as CUDA graphs, its experts beside the mixer with the resident ones first).
+      The server now drafts from the conversation by default (`M5N_LOOKUP=3`) and takes a draft only where the measured cost of a
+      window says it pays: adding docstrings to a Python file 88 -> 114 tok/s, quoting 78 -> 94.5, prose and new code unchanged,
+      summaries 1 % slower, the same answers. The MTP head stays off: its first draft stands 60-90 % of the time on code, but the
+      head costs 1.5 ms and more a window.
+    - Tried and dropped: an FP16 route from nibble to float (other bits), groups of 9 chunks (+1 %, but a stopped read ends only at a
+      group's end).
+    - **Faster where the cards cannot reach each other** (the bug and its first fix: propane865, #78). On such a machine the chunk
+      reader's bigger partial sums, copied card to card, never arrived and long prompts came out as garbage. #78 sent them through
+      host buffers. With tonight's pipeline there are more such copies, so peer access itself now goes off when the start-up test
+      fails and the driver stages every one of them through host memory; a second test at start checks such a copy. The same bits as
+      with P2P, and with P2P switched off on our board 33,577 tokens read at 764 tok/s (775 with P2P; #78's buffers 648 of 717).
 - **22 Dec 2026:** 🔆 **Muse Glimmer 1.5 writes 85 tok/s with drafts and reads 18 % faster.**
   - **Drafts.** Meta's DFlash 2 drafter (5 layers of the model's width) runs on both cards, 1.0 GiB each. The model checks up to 7
     drafts in one window, and the number offered follows the drafter's own confidence and the measured time of each window size.
@@ -154,39 +187,6 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
   generic kernel gives the same bits as `k_w_moe_gu3` for both types, in windows of 1 and 5 tokens. Built kernel by kernel
   against main for sm_60, sm_61, `--p5000` and sm_52, the port changes no arithmetic: a few kernels only take a multiply's
   operands in another order. Details in [KEPLER.md](KEPLER.md).
-- **22 Dec 2026 (night):** 🌀 **Mistral 5 Nano: fast reading as a switch, faster writing, faster FP32 reading.** At 125 W, from
-  empty expert slots, the current upload:
-    - **`M5N_PF_HALF=1`, lossy, off by default.** A P100 runs FP16 at twice its FP32 rate, but only through paired `HFMA2`
-      instructions. A chunk's dense GEMMs go through cuBLAS HGEMM (weights and inputs rounded to FP16 with a scale a matrix), the
-      routed experts through a half2 kernel of our own (`k_moe_half2`, 1.68x the FP32 one), attention and the indexer's scores in
-      half2 too. The router, the indexer's query and GDP's recurrence stay in FP32. 4,198 tokens at 966 tok/s and 33,577 at
-      1,156 (FP32: 718 and 768); a 223,936-token document in 208 s (323), a 459,080-token one in 7.8 min (12.1),
-      the same answers to the two hidden facts.
-    - **Its loss, by text.** Seven real texts of 8,192 tokens (three English, three in a smaller language, one of C++ code),
-      each read both ways, the NLL of the text's own next token at every position: +0.0002 ± 0.0004 (English), +0.0004 ± 0.0004
-      (the smaller language), +0.0005 ± 0.0008 (code), +0.0003 ± 0.0003 over all 57,337. The top token is the same at 98.4 %. A blind
-      judge of 33 pairs of differing answers: 23 equal, FP32 better in 7, fast reading in 3 (within chance, p = 0.34).
-    - **FP32 reading** 713 -> 768 tok/s at 33,577 tokens: groups of 6 chunks instead of 4, the last two groups sharing what
-      is left (a lone last chunk used to wait for its experts more than it computed), one chunk's exchange between the cards
-      hidden behind the next chunk's work (`M5N_LM_PIPE`: 744 -> 774 tok/s, the same bits), and GDP's recurrence in four shorter
-      chains (`k_gdp_core_T3`, 2x: the same sums in another order, so other last bits; `M5N_GDP2=1` gives the earlier ones).
-    - **Writing** 90 -> 94 tok/s with the same logits: dense products with x in shared memory (`k_mvTs`, the fastest of its
-      layouts for each shape), MXFP4 nibbles with one shift instead of two (`nib8_f32`: 10 experts UP 42.8 -> 36.9 us, DOWN
-      42.6 -> 33.8), and the picks already in VRAM launched inside the CUDA graph from a slot table in mapped memory, without
-      waiting for the host (`M5N_MIRROR`).
-    - **Verify windows** with every draft accepted: 4 tokens at once 122 -> 141 tok/s on code, 2 tokens 107 -> 111 (experts for one
-      or two of the window's tokens a tile, the window as CUDA graphs, its experts beside the mixer with the resident ones first).
-      The server now drafts from the conversation by default (`M5N_LOOKUP=3`) and takes a draft only where the measured cost of a
-      window says it pays: adding docstrings to a Python file 88 -> 114 tok/s, quoting 78 -> 94.5, prose and new code unchanged,
-      summaries 1 % slower, the same answers. The MTP head stays off: its first draft stands 60-90 % of the time on code, but the
-      head costs 1.5 ms and more a window.
-    - Tried and dropped: an FP16 route from nibble to float (other bits), groups of 9 chunks (+1 %, but a stopped read ends only at a
-      group's end).
-    - **Faster where the cards cannot reach each other** (the bug and its first fix: propane865, #78). On such a machine the chunk
-      reader's bigger partial sums, copied card to card, never arrived and long prompts came out as garbage. #78 sent them through
-      host buffers. With tonight's pipeline there are more such copies, so peer access itself now goes off when the start-up test
-      fails and the driver stages every one of them through host memory; a second test at start checks such a copy. The same bits as
-      with P2P, and with P2P switched off on our board 33,577 tokens read at 764 tok/s (775 with P2P; #78's buffers 648 of 717).
 - **21 Dec 2026 (night):** 🌀 **Mistral 5 Nano reads 3-8 % faster, the same logits.** A read's timeline (33,577 tokens, a card)
   showed the compute stream busy 45.7 of 48 s, 4.5 s of it the P2P copies of each block's partial sums (25 MB a chunk, two or
   three times a block). The last GEMM before an exchange now runs in two halves of 1,024 tokens, the first half crossing while

@@ -491,4 +491,22 @@ __global__ void __launch_bounds__(256) k_exp_down_W(PfExp E, const PfTile* __res
     }
 }
 
+// 22 Dec: a window's DOWN from the column layout (dnc_core): grid (tiles, LAT / 128) x 256, tiles of M picks of an expert; k_exp_down_W's bits
+template <int M>
+__global__ void __launch_bounds__(256, 2) k_exp_dnc_W(PfExp E, const PfTile* __restrict__ tiles, const float* __restrict__ eh,
+                                                      const float* __restrict__ wsel, float* __restrict__ ey) {
+    __shared__ float ps[M][16][128];
+    const PfTile tl = tiles[blockIdx.x];
+    const int g = blockIdx.y;
+    const float* hk[M];
+    int row[M];
+#pragma unroll
+    for (int m = 0; m < M; ++m) row[m] = E.rows[tl.o0 + m], hk[m] = eh + (size_t) row[m] * FEC;
+    float r[M];
+    dnc_core<M>(E.base[tl.u] + UP_QS + UP_SC, hk, g, ps, r);
+    if (threadIdx.x < 128)
+#pragma unroll
+        for (int m = 0; m < M; ++m) ey[(size_t) row[m] * LAT + 128 * g + threadIdx.x] = r[m] * wsel[row[m]];
+}
+
 }  // namespace m5n

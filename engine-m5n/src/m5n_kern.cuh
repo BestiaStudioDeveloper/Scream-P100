@@ -1445,6 +1445,94 @@ __global__ void __launch_bounds__(256) k_exp_down2(ExpSet P, const float* __rest
     }
 }
 
+// ------------------------------------------------------------------ 22 Dec evening (M5N_DNCOL): the experts' DOWN stored by columns, the same bytes: [2048 columns][768 rows]
+// nibbles (row r: byte r / 2, even rows low), then [64 blocks][768 rows] E8M0 bytes. relu^2 leaves ~86 % of the hidden units at 0, and a
+// written token now fetches and multiplies only the columns of the others. The sums are k_exp_down2's: its lane l chains the blocks l
+// and l + 32 and a shuffle tree adds the lanes; here a half warp (16 lanes x 8 rows) takes the blocks of the lanes l = u and u + 16, each
+// block's units in the chain's order (0, 16, 1, 17, ...; a unit at 0 adds nothing), and a thread a row adds the 16 parts in the
+// tree's order: the same bits. bench/mb_dnc.cu, 10 picks at 125 W, 14 % of the units on: 33.6 -> 17 us
+constexpr int DNW = LAT / 8;   // a column's 32-bit words
+// M picks of one expert (hk: their hidden units), the rows [128 g, 128 g + 128); res: row 128 g + tid of each pick (tid < 128)
+template <int M>
+__device__ __forceinline__ void dnc_core(const uint8_t* base, const float* const (&hk)[M], int g, float (*__restrict__ ps)[16][128], float (&res)[M]) {
+    const int tid = threadIdx.x, lane = tid & 31, u = tid >> 4, p = tid & 15, hs = lane & 16;
+    const uint8_t* cs = base + DN_QS + (size_t) g * 128 + p * 8;
+    const uint32_t* cq = (const uint32_t*) (base + (size_t) g * 64) + p;
+    float x0[M][4], x1[M][4];
+    uint2 e[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const float* hb = hk[m] + 32 * b + 16 * (p & 1) + (p >> 1);   // the chain's units p and p + 16
+            x0[m][i] = __ldg(hb) * 0x1p100f, x1[m][i] = __ldg(hb + 8) * 0x1p100f;
+        }
+        e[i] = __ldg((const uint2*) (cs + (size_t) b * LAT));
+    }
+    float t[M][2][8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int b = u + 16 * (i >> 1) + 32 * (i & 1);
+        bool o0 = false, o1 = false;
+#pragma unroll
+        for (int m = 0; m < M; ++m) o0 |= x0[m][i] != 0.f, o1 |= x1[m][i] != 0.f;
+        const uint32_t b0 = __ballot_sync(0xffffffffu, o0), b1 = __ballot_sync(0xffffffffu, o1);
+        const uint32_t mlo = (b0 & 0xffffu) | (b1 << 16), mhi = (b0 >> 16) | (b1 & 0xffff0000u);
+        uint32_t left = hs ? mhi : mlo;
+        const int c0 = __popc(mlo), c1 = __popc(mhi), nm = c0 > c1 ? c0 : c1;   // rounds: the fuller half's units
+        float s[M][8] = {};
+        for (int n = 0; n < nm; ++n) {
+            const int f = __ffs(left), c = f ? f - 1 : 0;
+            left &= left - 1;
+            const uint32_t q = __ldg(cq + (size_t) (32 * b + (c >> 1) + 16 * (c & 1)) * DNW);
+            float x[M], v[8];
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                x[m] = __shfl_sync(0xffffffffu, c & 16 ? x1[m][i] : x0[m][i], hs + (c & 15));
+                if (!f) x[m] = 0.f;
+            }
+            nib8_f32(q, v);
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+#pragma unroll
+                for (int r = 0; r < 8; ++r) s[m][r] = fmaf(v[r], x[m], s[m][r]);
+        }
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float sc = __uint_as_float(((((r < 4 ? e[i].x : e[i].y) >> (8 * (r & 3))) & 0xff) + 26u) << 23);
+#pragma unroll
+            for (int m = 0; m < M; ++m)
+                if (i & 1) t[m][i >> 1][r] += s[m][r] * sc; else t[m][i >> 1][r] = s[m][r] * sc;
+        }
+    }
+#pragma unroll
+    for (int m = 0; m < M; ++m)
+#pragma unroll
+        for (int r = 0; r < 8; ++r) ps[m][u][p * 8 + r] = t[m][0][r] + t[m][1][r];
+    __syncthreads();
+    if (tid >= 128) return;
+#pragma unroll
+    for (int m = 0; m < M; ++m) {
+        float a[2];
+#pragma unroll
+        for (int o = 0; o < 2; ++o)
+            a[o] = ((ps[m][o][tid] + ps[m][8 + o][tid]) + (ps[m][4 + o][tid] + ps[m][12 + o][tid])) + ((ps[m][2 + o][tid] + ps[m][10 + o][tid]) + (ps[m][6 + o][tid] + ps[m][14 + o][tid]));
+        res[m] = a[0] + a[1];
+    }
+}
+// one token's picks: grid (LAT / 128, picks) x 256
+__global__ void __launch_bounds__(256, 3) k_exp_dnc(ExpSet P, const float* __restrict__ h, const float* __restrict__ wsel, float* __restrict__ y) {
+    __shared__ float ps[1][16][128];
+    const int k = (int) ((P.km >> (4 * blockIdx.y)) & 15ull), g = blockIdx.x;
+    if (P.dslot && P.dmiss[k] != P.pass) return;
+    const uint8_t* base = (P.dslot ? P.pool + (size_t) P.dslot[k] * HALF_EXP : pick(P, k)) + UP_QS + UP_SC;
+    const float* hk[1] = {h + (size_t) k * FEC};
+    float r[1];
+    dnc_core<1>(base, hk, g, ps, r);
+    if (threadIdx.x < 128) y[(size_t) k * LAT + 128 * g + threadIdx.x] = r[0] * wsel[k];
+}
+
 // ------------------------------------------------------------------ M5N_DEVCACHE (20 Dec): the experts' VRAM cache decided on the card,
 // without the host between a MoE block's router and its experts. The same policy on both cards (the same picks, one block, a fixed
 // order): a pick whose half is in a slot is a hit; a missing one takes the coldest slot (the oldest last use) that holds none of this

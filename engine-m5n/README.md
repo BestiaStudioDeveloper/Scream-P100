@@ -13,8 +13,8 @@ head), written from scratch for two Tesla P100 16 GB (sm_60). Not a Strata fork;
 | 📖 Reading 33,577 tokens | **980 tok/s** | **1,440 tok/s** |
 | 📖 A 223,936-token document (server) | **250 s · 897 tok/s** | **173 s · 1,293 tok/s** |
 | 📖 A 459,080-token document (server) | **9.4 min · 813 tok/s** | **6.8 min · 1,129 tok/s** |
-| ✍️ Writing code, short prompt | **95 tok/s** | the same |
-| ✏️ Rewriting a Python file with docstrings added (server, the whole reply, drafts from the conversation) | **107 tok/s** | the same |
+| ✍️ Writing code, short prompt | **101 tok/s** | the same |
+| ✏️ Rewriting a Python file with docstrings added (server, the whole reply, drafts from the conversation) | **98 tok/s** | **108 tok/s** (it words the reply differently) |
 | ✍️ Writing after 33,577 / 223,936 / 459,080 tokens | 74 / 65 / 54 tok/s | the same |
 
 All reads start from empty expert slots, in chunks of 4,096 tokens, layer by layer in groups of up to 6 chunks. Nothing here raises a
@@ -132,6 +132,14 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   buffers a card, which used to lie there unused during writing. Now a read borrows the last expert slots for them, as many as its chunks need (a
   short next turn takes a few), and gives them back at its end. Writing has 510 more expert halves a card in VRAM than this morning, although
   the chunks doubled: code 94 -> 96 tok/s (1,024 tokens, both builds in turn on the same prompt), the same bits, reading as fast as before.
+- **An expert's zeros when writing** (22 Dec, evening). relu² leaves only ~14 % of an expert's hidden units above 0, and a unit that is 0 adds nothing to its
+  DOWN product. By rows, as the GGUF has them, a P100 still had to read every weight. Now the DOWN halves lie by columns in RAM and in VRAM (`M5N_DNCOL`,
+  `k_exp_dnc`; the same bytes, turned at load): a warp's ballot finds the units above 0 and only their columns are read and multiplied, each
+  lane's sums in the order they always had. 33.6 -> 17.1 µs for a token's 10 experts, **the same bits** (`bench/mb_dnc.cu`; still 28.5 against 34.3 µs with 30 % of the units above 0).
+- **A missing expert's DOWN straight from RAM** (`M5N_DN_DIRECT`, 22 Dec, evening). About 10 of a token's 280 experts are not in VRAM. The layer used to wait
+  until both of an expert's products had crossed PCIe (1.7 MB). Now only UP is waited for; DOWN reads its few nonzero columns directly from the page-locked
+  RAM, and the whole of it goes to its slot afterwards, while the next layers run. The same bits. Both changes together: code
+  94.9 -> 98.3 (columns) -> 100.9 tok/s (direct), 1,024 tokens at 125 W, ten runs in turn on the same prompt, the tokens the same every time.
 - **Verify windows.** Up to 4 tokens through the trunk at once with the one-token path's bits (tested: the same tokens and
   logits). Since 22 Dec a window of 2, 3 or 4 tokens costs 1.5, 1.95 and 2.2 single tokens' time (4 tokens: 3 before): the dense
   products above, the experts with one or two of the window's tokens a tile and x in registers (`k_exp_up_W`, `k_exp_down_W`), the
@@ -142,7 +150,8 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
   window of 1 to 4 tokens costs and how often drafts stand after a match of a given length, and offers only as many as give the
   most tokens a second, often none. Through the server at 125 W: a Python file rewritten with docstrings (the whole reply,
   reasoning and file, 3,404 tokens) 86 -> 107 tok/s, a question about quoting a document 85 -> 90, a story 95.5 -> 99, new code 91 -> 91.5, the
-  same text with and without drafts to the last character in all four. (This morning's 88 -> 114 and 78 -> 94.5 covered only the start of the replies.) Sampled replies (temperature 0.7) copy less exactly and gain less: 81 -> 83 and 74 -> 82, the same
+  same text with and without drafts to the last character in all four (afternoon build, prompts read in FP16; the evening's build writes the same replies at 108, 95, 100 and 93).
+  With the prompt read in FP32 the model words these replies differently and reasons longer: 98, 101, 98 and 96, each the same text as the build before, which wrote them at 96, 95, 93 and 90. Sampled replies (temperature 0.7) copy less exactly and gain less: 81 -> 83 and 74 -> 82, the same
   tokens for the same seed.
 - **The model's MTP head** (`M5N_MTP=1` in the server) drafts in the same windows, also exactly. Its first draft
   stands 60-90 % of the time on code and repetitive English and 33 % on prose in another language, but the head itself costs 1.5 ms
@@ -193,6 +202,19 @@ and no text or language stands out. (With this morning's chunks of 2,048 the sam
 nearly tied the other one may win, so a long greedy reply can choose other words. On our four check prompts the KL against
 llama.cpp stays close to FP32's (0.0003-0.0035 against 0.0003-0.0022), and the two facts hidden in the 223,936-token and the
 459,080-token document are found with the same answers. If a reply has to be reproducible to the bit, leave the switch off.
+
+**Why it is not the default: 120 hidden words.** Two documents of ~225,000 tokens with 40 and 80 sentences of one pattern spread
+over them ("the password of the Perth office is falcon"), each asked for on its own through the server, with room to finish the
+reasoning:
+
+| | FP32 | Fast reading |
+|---|---|---|
+| 40 passwords | 40 | 39 |
+| 80 passwords and locker words | 80 | 80 |
+
+The one miss is real: fast reading answered "fallon" for "falcon" in both runs of the first document, FP32 "falcon" in both. In
+the second document fast reading got the same word right. So it finds everything it is asked for, but once in 120 it misread one
+letter of a word. For summaries and questions that hardly matters; where names, numbers or code have to be copied exactly, read in FP32.
 
 **And whole answers** (measured with this morning's build). 44 questions about a passage (28 in the smaller language, 16 in English), answered greedily through the server
 after a read of each kind. 8 answers are the same to the letter; the rest part ways at some nearly tied token. FP32 does that too when
@@ -258,7 +280,7 @@ experts in VRAM and writes a little slower. Measured at 125 W, the current uploa
 
 | `-c` | Experts in VRAM | Writing, short prompt | Long prompts |
 |---|---|---|---|
-| `128k` | 48 % (36) | ~95 tok/s at an 8k context (70–71) | 33,577 tokens read at 980 tok/s (test program), then 74 tok/s writing (44) |
+| `128k` | 48 % (36) | ~101 tok/s at an 8k context (70–71) | 33,577 tokens read at 980 tok/s (test program), then 74 tok/s writing (44) |
 | `256k` | 43 % (31) | (54, the first answer after loading) | through the server a 223,936-token document in 250 s (897 tok/s), then 65 tok/s writing (52) |
 | `512k` | 31 % (19) | (43, the first answer after loading) | through the server a 459,080-token document in 9.4 min (813 tok/s), then 54 tok/s writing (42.5) |
 
@@ -302,6 +324,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 | `M5N_ATTN2`, `M5N_TOPK2`, `M5N_GDP2`, `M5N_ATTNT` | 1, 1, 2, 2 | the faster attention and indexer top-k when writing, the chunk's GDP steps (2: four chains, other last bits; 1: one chain, the bits of the first kernel) and attention (2 query heads a block); 0 (or 1 for `M5N_ATTNT`): the first kernels. All but `M5N_GDP2=2` keep the bits |
 | `M5N_ATTNL`, `M5N_DIDX` | 2, 1 | writing past 2,048 positions: the attention over the indexer's list only (2: `k_attn_el` + `k_attn_vx`; 1: `k_attn_vl`, one kernel; 0: `k_attn_sc` + `k_attn_v` over every position), the indexer's scores with `k_idx_score_T3` (0: `k_idx_score`). The same bits; `bench/mb_dec.cu` checks and times them on one card |
 | `M5N_PF_POOL` | 1 (0 with the MTP head) | a read's buffers lie in expert slots borrowed for the read; 0: beside them, always |
+| `M5N_DNCOL`, `M5N_DN_DIRECT` | 1, 1 | the experts' DOWN by columns (0: by rows; the kernels kept from before, such as `M5N_WEXP=0`, need the rows and say so); writing: a missing expert's DOWN read from RAM where its hidden units are above 0 (0: after its copy). The same bits |
 | `M5N_PF_ZERO`, `M5N_ATTNT` | 1, 5 | reading: the experts' DOWN without relu²'s zeros (the same bits); the attention as tiled products (`k_attn5_*`; 2: `k_attn_T4`, the bits before 22 Dec afternoon) |
 | `M5N_GCONV`, `M5N_LM_TAIL` | 1, 1 | reading: GDP's convolution with a chunk's tokens side by side; the last block only for the rows whose logits are wanted. The same bits |
 | `M5N_IDX2`, `M5N_TKL`, `M5N_IDXSPLIT` | 3, 2, 8192 | reading: the indexer's scores as tiled products (3, `k_idx_score_T5`; 2: a thread a key, `k_idx_score_T3`, the earlier bits; 1: a warp a key, 0: the first kernel), its top-2,048 from a sample's candidates (`k_topk_list_T2`; 1: four radix passes over all scores), each card listing half of a chunk's tokens from this position on (0: both cards all). The same bits; `bench/mb_idx.cu` checks and times them on one card |
@@ -362,5 +385,5 @@ replay a pick trace through cache policies;
 `bench/mb_dec.cu` (the indexer and writing's attention at depth), `bench/mb_q8.cu` (the Q8_0 dense kernels: bits against a host
 emulation for every dense shape, and their time against BF16), `bench/mb_mvs.cu`, `bench/mb_rt.cu` and `bench/mb_up.cu` (writing's
 dense, router and expert kernels: the same bits, their time), `bench/mb_moeh.cu`, `bench/mb_attn.cu` and `bench/mb_gdp.cu` (a chunk's
-experts and attention in half2, GDP's steps: error and time), `bench/mb_dn0.cu`, `bench/mb_attn_t5.cu` and `bench/mb_idx_t5.cu` (reading since
+experts and attention in half2, GDP's steps: error and time), `bench/mb_dnc.cu` (writing since 22 Dec evening: an expert's DOWN by columns), `bench/mb_dn0.cu`, `bench/mb_attn_t5.cu` and `bench/mb_idx_t5.cu` (reading since
 22 Dec afternoon: the experts without their zeros, attention and indexer as tiled products).

@@ -104,6 +104,14 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (evening):** 🌀 **Mistral 5 Nano writes 101 tok/s, the same bits.** Code, 1,024 tokens at 125 W: 94.9 -> 100.9 tok/s, the two builds in turn, every token the same.
+  Through the server four whole replies (a file rewritten, a quote, a story, new code) are the same to the last character and 2-7 % faster.
+    - **By columns.** relu² leaves ~14 % of an expert's hidden units above 0. Its DOWN half now lies by columns in RAM and VRAM (the same bytes, turned at load), and a written
+      token reads and multiplies only the columns of those units, each sum in its old order: 33.6 -> 17.1 µs for a token's 10 experts, +3.6 % writing. Prompts read as fast as before, with the
+      same bits. What did not help: several columns at a time, a list of the units in shared memory (31 µs), fewer registers a lane (-1.5 µs, kept).
+    - **Straight from RAM.** ~10 of a token's 280 experts are missing in VRAM. The layer waits for their UP only; DOWN reads its few columns over PCIe from the page-locked RAM and
+      the whole half is copied to its slot behind the next layers: another +2.6 %.
+    - **Why FP32 stays the default read.** 120 words hidden in two 225,000-token documents: FP32 found 120, the opt-in fast reading 119 ("fallon" for "falcon", twice).
 - **22 Dec 2026 (afternoon):** 🌀 **Mistral 5 Nano reads 28 % faster at the same power.** At 125 W, from empty expert slots, FP32 and in brackets the
   opt-in fast reading: 4,198 tokens 718 -> 780 tok/s (966 -> 1,070), 33,577 tokens 768 -> 980 (1,156 -> 1,440), a 223,936-token document
   323 -> 250 s (208 -> 173), a 459,080-token one 12.1 -> 9.4 min (7.8 -> 6.8), the same answers to the two hidden facts. Writing code 95 tok/s.

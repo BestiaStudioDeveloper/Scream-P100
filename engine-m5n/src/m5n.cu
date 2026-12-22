@@ -156,6 +156,13 @@ struct CardPool {
 };
 static CardPool g_pool;
 
+// M5N_DNCOL (22 Dec evening): the experts' DOWN by columns, in RAM and in VRAM; 0: by rows, as in the GGUF. The kernels kept from
+// before (M5N_PF_GEMM=0/1, M5N_PF_ZERO=0, M5N_WEXP=0, ...) read rows only
+static bool g_dnc = true;
+static void rows_only(const char* what) {
+    if (g_dnc) throw std::runtime_error(std::string("m5n: ") + what + " reads the experts by rows: set M5N_DNCOL=0");
+}
+
 // ------------------------------------------------------------------ weights
 struct Mat16 {
     uint16_t* d = nullptr;   // BF16 rows, or (21 Dec) Q8_0 rows as q (int8) + s (f16 scales a 32 columns): k_mv3q's layout
@@ -277,6 +284,7 @@ struct Card {
     uint8_t* hexp = nullptr;   // page-locked [moe layer][expert] halves
     // M5N_DEVCACHE (20 Dec): the cache decided on the card (DCache), hexp as the kernels see it, a stream for k_cache_copy; dev_live: the
     // card's state is the newer one, host_dirty: the host's Lru is
+    bool dn_pending = false;   // DOWN copies under way on cst that no stream waits for (M5N_DN_DIRECT)
     uint8_t* hexp_d = nullptr;
     DCache dc{};
     bool dev_live = false, host_dirty = true;
@@ -688,6 +696,7 @@ static void load_experts(Model& M, int c) {
     Card& K = M.cards[c];
     std::vector<int> eb = M.moe_blocks;   // the trunk's MoE blocks, then the MTP head's (mi = nmoe)
     if (M.mtp_il >= 0) eb.push_back(M.mtp_il);
+    if (const char* v = env("M5N_DNCOL")) g_dnc = atoi(v) != 0;
     const size_t per = eb.size() * NE * HALF_EXP;
     CK(cudaHostAlloc((void**) &K.hexp, per, cudaHostAllocPortable));
     std::vector<std::thread> th;
@@ -713,6 +722,20 @@ static void load_experts(Model& M, int c) {
                             std::memcpy(uqs + ((size_t) r * UPB + b) * 16, blk + 1, 16);
                         }
                     const uint8_t* dn = td.data + (size_t) e * LAT * (FE / 32) * 17;
+                    if (g_dnc) {   // by columns (m5n_kern.cuh: k_exp_dnc): two rows' nibbles a byte
+                        for (int r = 0; r < LAT; r += 2)
+                            for (int b = 0; b < DNB; ++b) {
+                                const uint8_t* q0 = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
+                                const uint8_t* q1 = q0 + (size_t) (FE / 32) * 17;
+                                dsc[(size_t) b * LAT + r] = q0[0], dsc[(size_t) b * LAT + r + 1] = q1[0];
+                                uint8_t* o = dqs + (size_t) (32 * b) * (LAT / 2) + r / 2;
+                                for (int j = 0; j < 16; ++j, o += LAT / 2) {
+                                    const uint8_t a0 = q0[1 + j], a1 = q1[1 + j];
+                                    o[0] = (uint8_t) ((a0 & 15) | (a1 << 4)), o[16 * (LAT / 2)] = (uint8_t) ((a0 >> 4) | (a1 & 0xf0));
+                                }
+                            }
+                        continue;
+                    }
                     for (int r = 0; r < LAT; ++r)
                         for (int b = 0; b < DNB; ++b) {
                             const uint8_t* blk = dn + ((size_t) r * (FE / 32) + (size_t) DNB * c + b) * 17;
@@ -1140,6 +1163,10 @@ struct Engine {
     }
     void exp_down(Card& K, const ExpSet& P, int ny = TK, cudaStream_t s = nullptr) {
         if (!s) s = K.st;
+        if (g_dnc) {
+            k_exp_dnc<<<dim3(LAT / 128, ny), 256, 0, s>>>(P, K.h, K.wsel, K.ey);
+            return;
+        }
 #define M5N_DN(D, R) k_exp_down2<D, R><<<dim3(LAT / (8 * R), ny), 256, 0, s>>>(P, K.h, K.wsel, K.ey)
         if (dec == 0) {
             if (rpw_dn == 4) M5N_DN(0, 4); else if (rpw_dn == 16) M5N_DN(0, 16); else M5N_DN(0, 8);
@@ -1229,6 +1256,7 @@ struct Engine {
             else if (g.type == 2) mir_on() ? moe_host_mirror(K, K.B[(size_t) g.il]) : moe_host_experts(K, K.B[(size_t) g.il], c, -1);
         }
         CK(cudaStreamSynchronize(K.st));
+        if (K.dn_pending) { CK(cudaStreamSynchronize(K.cst)); K.dn_pending = false; }   // the last DOWN copies are in their slots
     }
     // a token: through the graphs when they may run (a head and M5N_GRAPHS), else token2
     void token_any(int c, int pos, bool head) {
@@ -1298,6 +1326,7 @@ struct Engine {
         for (const auto& [key, s] : K.lru.slot_of) K.tab[key] = s;
         K.mir_dirty = false;
     }
+    int dn_direct = 1;   // M5N_DN_DIRECT (22 Dec evening): see moe_host_mirror; 0: the copied experts' DOWN waits for its copy
     void moe_host_mirror(Card& K, const Block& b) {
         CK(cudaEventSynchronize(K.evsel));
         int picks[TK], got[TK], q[TK], nq = 0;
@@ -1333,6 +1362,24 @@ struct Engine {
         for (int i = 0; i < nq; ++i)
             CK(cudaMemcpyAsync((void*) Q.p[q[i]], K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP, up, cudaMemcpyHostToDevice, K.cst));
         CK(cudaEventRecord(K.evcu, K.cst));
+        if (g_dnc && dn_direct) {
+            // the copied experts' DOWN straight from the page-locked RAM: only the columns of their hidden units above 0 (~a fifth of
+            // the bytes); the whole DOWN goes to its slot after that, behind the layer's back (token2g waits for the copies at its end)
+            CK(cudaStreamWaitEvent(K.xst, K.evld, 0));
+            CK(cudaStreamWaitEvent(K.xst, K.evcu, 0));
+            exp_up(K, Q, nq, K.xst);
+            ExpSet R = Q;
+            if (!K.hexp_d) CK(cudaHostGetDevicePointer((void**) &K.hexp_d, K.hexp, 0));
+            for (int i = 0; i < nq; ++i) R.p[q[i]] = K.hexp_d + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP;
+            exp_down(K, R, nq, K.xst);
+            CK(cudaEventRecord(K.evexp, K.xst));
+            CK(cudaStreamWaitEvent(K.st, K.evexp, 0));
+            CK(cudaStreamWaitEvent(K.cst, K.evexp, 0));
+            for (int i = 0; i < nq; ++i)
+                CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
+            K.dn_pending = true;
+            return;
+        }
         for (int i = 0; i < nq; ++i)
             CK(cudaMemcpyAsync((void*) (Q.p[q[i]] + up), K.hexp + ((size_t) b.mi * NE + picks[q[i]]) * HALF_EXP + up, HALF_EXP - up, cudaMemcpyHostToDevice, K.cst));
         CK(cudaEventRecord(K.evcp, K.cst));
@@ -1619,7 +1666,7 @@ struct Engine {
                 const ExpSet P = experts(K, b.mi, picks);
                 CK(cudaStreamWaitEvent(K.st, K.evcp, 0));
                 k_exp_up<<<dim3(FEC / 8, TK), 256, 0, K.st>>>(P, K.lat, K.h);
-                k_exp_down<<<dim3(LAT / 8, TK), 256, 0, K.st>>>(P, K.h, K.wsel, K.ey);
+                rows_only("M5N_OLD=1"), k_exp_down<<<dim3(LAT / 8, TK), 256, 0, K.st>>>(P, K.h, K.wsel, K.ey);
                 k_exp_sum<<<(LAT + 255) / 256, 256, 0, K.st>>>(K.ey, K.latp);
                 xchg(K, K.latp, LAT, K.latf);
                 k_rms<<<1, 768, 0, K.st>>>(K.latf, b.rnorm, K.latn, LAT, eps);
@@ -1971,27 +2018,33 @@ struct Engine {
             const int nup = gtu[gi + 1] - gtu[gi], ndn = gtd[gi + 1] - gtd[gi];
             if (mh && pf_moeh == 2 && nup > 0) {
                 k_moe_half2<true><<<dim3(nup, FEC / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], h_x16[K.c], nullptr, P.eh);
-                if (pf_zero) k_moe_dnh0<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
-                else k_moe_half2<false><<<dim3(nup, LAT / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+                if (pf_zero && g_dnc) k_moe_dnh0c<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+                else if (pf_zero) k_moe_dnh0<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
+                else rows_only("M5N_PF_ZERO=0"), k_moe_half2<false><<<dim3(nup, LAT / G2N), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
             } else if (mh && nup > 0) {
+                rows_only("M5N_PF_MOEH=1");
                 k_moe_half<true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], h_x16[K.c], nullptr, P.eh);
                 k_moe_half<false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], (const __half*) P.eh, P.wsel, P.ey);
             } else if (pf_gemm == 2 && nup > 0) {
                 static_assert(G2M == GBM, "k_moe_gemm2 takes k_moe_gemm's tiles");
                 k_moe_gemm2<true><<<dim3(nup, FEC / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
-                if (pf_zero)
+                if (pf_zero && g_dnc)
+                    k_moe_dn0c<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
+                else if (rows_only("M5N_PF_ZERO=0"), pf_zero)
                     k_moe_dn0<<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
                 else if (pf_dn128)
                     k_moe_gemm2<false, 128><<<dim3(nup, LAT / 128), 128, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
                 else
                     k_moe_gemm2<false><<<dim3(nup, LAT / G2N), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
             } else if (pf_gemm && nup > 0) {
+                rows_only("M5N_PF_GEMM=1");
                 k_moe_gemm<true><<<dim3(nup, FEC / GBN), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, nullptr, P.eh);
                 k_moe_gemm<false><<<dim3(nup, LAT / GBN), 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.eh, P.wsel, P.ey);
             } else if (nup > 0) {
                 k_exp_up_T<8, 8><<<nup, 256, 0, K.st>>>(E, P.d_tup, gtu[gi], P.lat, P.eh);
             }
             if (!pf_gemm && ndn > 0) {
+                rows_only("M5N_PF_GEMM=0");
                 k_exp_down_T<4, 8><<<ndn, 256, 4 * DNB * XP * 4, K.st>>>(E, P.d_tdn, gtd[gi], P.eh, P.wsel, P.ey);
             }
             for (const auto& [e, idx] : x.copies)   // warm: the staged half into its new slot, before the staging is reused
@@ -2748,6 +2801,11 @@ struct Engine {
             auto run = [&](const PfTile* a, int na, const PfTile* b2, int nb2) {
                 if (na) k_exp_up_W<1, 8><<<dim3(na, FEC / 64), 256, 0, s>>>(E, a, W.lat, W.eh);
                 if (nb2) k_exp_up_W<2, 8><<<dim3(nb2, FEC / 64), 256, 0, s>>>(E, b2, W.lat, W.eh);
+                if (g_dnc) {
+                    if (na) k_exp_dnc_W<1><<<dim3(na, LAT / 128), 256, 0, s>>>(E, a, W.eh, W.wsel, W.ey);
+                    if (nb2) k_exp_dnc_W<2><<<dim3(nb2, LAT / 128), 256, 0, s>>>(E, b2, W.eh, W.wsel, W.ey);
+                    return;
+                }
                 if (na) k_exp_down_W<1, 4><<<dim3(na, LAT / 32), 256, 0, s>>>(E, a, W.eh, W.wsel, W.ey);
                 if (nb2) k_exp_down_W<2, 8><<<dim3(nb2, LAT / 32), 128, 0, s>>>(E, b2, W.eh, W.wsel, W.ey);
             };
@@ -2758,6 +2816,7 @@ struct Engine {
             }
             return;
         }
+        rows_only("M5N_WEXP=0");
         int ntu = 0, ntd = 0;
         for (int u = 0; u < nu; ++u) {
             for (int f = 0; f < cnt[u]; f += 8) tup[ntu++] = PfTile{u, ofs[u] + f, std::min(8, cnt[u] - f), 0};
@@ -3236,6 +3295,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_MVS")) E.mvs = atoi(v);
     if (const char* v = env("M5N_MIRROR")) E.mirror = atoi(v);
     if (const char* v = env("M5N_WEXP")) E.wexp = atoi(v);
+    if (const char* v = env("M5N_DN_DIRECT")) E.dn_direct = atoi(v);
     if (const char* v = env("M5N_WGRAPH")) E.wgraph = atoi(v);
     if (const char* v = env("M5N_WOVL")) E.wovl = atoi(v);
     if (const char* v = env("M5N_RTS")) E.rts = atoi(v);
@@ -3760,6 +3820,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_MVS")) E.mvs = atoi(v);
     if (const char* v = env("M5N_MIRROR")) E.mirror = atoi(v);
     if (const char* v = env("M5N_WEXP")) E.wexp = atoi(v);
+    if (const char* v = env("M5N_DN_DIRECT")) E.dn_direct = atoi(v);
     if (const char* v = env("M5N_WGRAPH")) E.wgraph = atoi(v);
     if (const char* v = env("M5N_WOVL")) E.wovl = atoi(v);
     if (const char* v = env("M5N_RTS")) E.rts = atoi(v);
@@ -3893,6 +3954,7 @@ int main(int argc, char** argv) {
                     else if (k == "ms") E.mvs = atoi(v.c_str());
                     else if (k == "mi") E.mirror = atoi(v.c_str());
                     else if (k == "we") E.wexp = atoi(v.c_str());
+                    else if (k == "dd") E.dn_direct = atoi(v.c_str());
                     else if (k == "wg") E.wgraph = atoi(v.c_str());
                     else if (k == "pp") E.lm_pipe = atoi(v.c_str());
                     else if (k == "lt") E.lm_tail = atoi(v.c_str());

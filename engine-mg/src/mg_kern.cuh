@@ -327,10 +327,10 @@ __global__ void __launch_bounds__(WPB * 32) k_mv16(const uint8_t* __restrict__ W
 // q | k | v | gate, stride floats apart
 __global__ void __launch_bounds__(128) k_qk(float* __restrict__ qkvg, int stride, const float* __restrict__ qw, const float* __restrict__ kw,
                                             int pos0, int rope, float base, __half* __restrict__ Kc, __half* __restrict__ Vc, int cap,
-                                            const int* __restrict__ dtok) {   // dtok (graphs): pos0 = dtok[0] on the card
+                                            const int* __restrict__ dtok, int h0 = 0) {   // dtok (graphs): pos0 = dtok[0] on the card; h0: the first head (QHC: only K and V)
     __shared__ float red[32], sv[HD];
     if (dtok) pos0 = dtok[0];
-    const int h = blockIdx.x, t = threadIdx.x, pos = pos0 + blockIdx.y;
+    const int h = blockIdx.x + h0, t = threadIdx.x, pos = pos0 + blockIdx.y;
     float* row = qkvg + (size_t) blockIdx.y * stride;
     float* x = h < QHC ? row + h * HD : row + QC;
     const float* w = h < QHC ? qw : kw;
@@ -535,17 +535,20 @@ __global__ void __launch_bounds__(FT) k_fa(const float* __restrict__ qkvg, int s
                                              : __ldg((const uint4*) (src + (size_t) (p % cap) * HD) + c16);
         }
     };
-    auto store = [&]() {
+    // turn (K, 22 Dec): components y z w x, so that the two halves of a product, both from 16-byte loads (component = register bank), sit in
+    // different banks: 63 % of the HFMA2 had a bank conflict. The same products in the same order
+    auto store = [&](bool turn) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const int u = tid + FT * j, row = u >> 4, c16 = u & 15;
-            *(uint4*) &KV[row * KSTR + 4 * c16] = pre[j];
+            const uint4 v = pre[j];
+            *(uint4*) &KV[row * KSTR + 4 * c16] = turn ? make_uint4(v.y, v.z, v.w, v.x) : v;
         }
     };
     if (lo <= posb) fetch(Kc, lo, false);
     for (int tb = lo; tb <= posb; tb += FP) {
         __syncthreads();   // the last tile's P V is done with KV (and Q is staged)
-        store();
+        store(true);
         __syncthreads();
         fetch(Vc, tb, true);   // V rows in flight during the scores
         float s[4][4];
@@ -567,10 +570,10 @@ __global__ void __launch_bounds__(FT) k_fa(const float* __restrict__ qkvg, int s
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
                         half2 a = ha[i][j];
-                        a = __hfma2(as_h2(qv[i].x), as_h2(kv[j].x), a);
-                        a = __hfma2(as_h2(qv[i].y), as_h2(kv[j].y), a);
-                        a = __hfma2(as_h2(qv[i].z), as_h2(kv[j].z), a);
-                        a = __hfma2(as_h2(qv[i].w), as_h2(kv[j].w), a);
+                        a = __hfma2(as_h2(qv[i].x), as_h2(kv[j].w), a);
+                        a = __hfma2(as_h2(qv[i].y), as_h2(kv[j].x), a);
+                        a = __hfma2(as_h2(qv[i].z), as_h2(kv[j].y), a);
+                        a = __hfma2(as_h2(qv[i].w), as_h2(kv[j].z), a);
                         ha[i][j] = a;
                     }
                 if ((d8 & 7) == 7) {   // every 64 dims to f32
@@ -622,7 +625,7 @@ __global__ void __launch_bounds__(FT) k_fa(const float* __restrict__ qkvg, int s
             *(uint2*) &Ps[(cg + 8 * j) * PSTR + 4 * rg] = w;
         }
         __syncthreads();   // the scores are done with K; P is visible
-        store();           // V
+        store(false);      // V
         __syncthreads();
         if (tb + FP <= posb) fetch(Kc, tb + FP, false);   // the next K rows in flight during P V
         {
@@ -693,8 +696,10 @@ __global__ void __launch_bounds__(HD) k_attn_comb(const float* __restrict__ part
         a = fmaf(w, pp[(size_t) z * QHC * APART + 2 + d], a);
     }
     a /= l;
-    const float g = qkvg[(size_t) t * stride + QC + 2 * HD + h * HD + d];
-    a *= 1.f / (1.f + expf(-g));
+    if (qkvg) {   // (null: no gate, the drafter)
+        const float g = qkvg[(size_t) t * stride + QC + 2 * HD + h * HD + d];
+        a *= 1.f / (1.f + expf(-g));
+    }
     const size_t i = (size_t) t * QC + h * HD + d;
     if (o) o[i] = a;
     if (o16) o16[i] = __float2half(a);
@@ -725,7 +730,13 @@ __device__ __forceinline__ float x_wait(const volatile unsigned long long* o, si
 }
 __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, Xch X, unsigned k, int c, float* __restrict__ x,
                                                const float* __restrict__ pw, const float* __restrict__ wn, float* __restrict__ xa,
-                                               __half* __restrict__ xa16, int sent, const int* __restrict__ dtok, unsigned off) {
+                                               __half* __restrict__ xa16, int sent, const int* __restrict__ dtok, unsigned off, int nseg = 1, size_t ss = 0) {
+    // nseg: the partials come in column parts (k_lr), ss floats apart: added first, in order
+    auto pt = [&](size_t i) {
+        float a = part[i];
+        for (int s = 1; s < nseg; ++s) a += part[(size_t) s * ss + i];
+        return a;
+    };
     // sent: the producer already sent the partials; dtok (graphs): k = dtok[1] + off
     __shared__ float red[32];
     if (dtok) k = (unsigned) dtok[1] + off;
@@ -734,20 +745,20 @@ __global__ void __launch_bounds__(1024) k_join(const float* __restrict__ part, X
     constexpr int PT = (N + 1023) / 1024;
     for (int j = 0; j < PT && !sent; ++j) {
         const int i = threadIdx.x + 1024 * j;
-        if (i < N) X.send[base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(part[row + i]);
+        if (i < N) X.send[base + i] = ((unsigned long long) (k + 1) << 32) | __float_as_uint(pt(row + i));
     }
-    float s[PT], ss = 0.f;
+    float s[PT], sq = 0.f;
 #pragma unroll
     for (int j = 0; j < PT; ++j) {
         const int i = threadIdx.x + 1024 * j;
         s[j] = 0.f;
         if (i < N) {
-            const float o = x_wait(X.recv, base + i, k), m = part[row + i];
+            const float o = x_wait(X.recv, base + i, k), m = pt(row + i);
             s[j] = c == 0 ? m + o : o + m;
-            ss = fmaf(s[j], s[j], ss);
+            sq = fmaf(s[j], s[j], sq);
         }
     }
-    const float sc = rsqrtf(block_sum(ss, red) / N + EPS_POST);
+    const float sc = rsqrtf(block_sum(sq, red) / N + EPS_POST);
     float ss2 = 0.f;
 #pragma unroll
     for (int j = 0; j < PT; ++j) {

@@ -51,6 +51,7 @@ ap.add_argument("--model", required=True)
 ap.add_argument("-c", "--ctx", type=int, default=262144)
 ap.add_argument("--engine", required=True, help="engine-mg's mg")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
+ap.add_argument("--drafter", default=os.environ.get("MG_DRAFTER", ""), help="the model's DFlash 2 drafter (GGUF): drafts checked in windows, the replies stay the same")
 ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
 ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("MG_VIS_THREADS", "14")))
@@ -342,6 +343,8 @@ LOCK = threading.Lock()
 class Engine:
     def __init__(self):
         cmd = [A.engine, "--serve", "--native", A.model, "--max-context", str(A.ctx)] + (["--vision"] if False else [])
+        if A.drafter:   # the DFlash 2 drafter (21 Dec): the same replies, faster
+            cmd += ["--mtp", A.drafter, "--spec", "7"]
         print("mg_server: starting " + " ".join(cmd), file=sys.stderr, flush=True)
         self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, preexec_fn=_pdeath)
         self.q = queue.Queue()

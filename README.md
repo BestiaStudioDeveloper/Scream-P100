@@ -37,8 +37,9 @@
 - 🔒 **Your power settings stay yours:** no engine changes the cards' power limits unless you ask it to. Raising them while a
   long prompt is read is a switch you turn on (`Q4E_READ_POWER`, `M5N_READ_POWER`, `MG_READ_POWER`), never a default.
 - 🎯 **Exact by default:** every speedup was checked against the build before it, the same tokens and first-token logits
-  (KL 0). One default is not the same to the bit, and says so: Mistral 5 Nano reads prompts in FP16, with no loss we can measure (`M5N_PF_HALF=0`
-  is the exact read). The few lossy options are off unless you set them.
+  (KL 0). Two defaults of 22 Dec are not the same to the bit, and say so. Neither has a loss we can measure, and a switch brings the
+  earlier read back: Mistral 5 Nano reads prompts in FP16 (`M5N_PF_HALF=0`: FP32), Muse Glimmer 1.5 with kernels that add in another
+  order (`MG_PF3=0 MG_FA=1`). The few lossy options are off unless you set them.
 - 👥 **Ready to serve:**
   - an OpenAI-compatible API, pictures and tool calls;
   - up to 786,432 tokens of context in 64 GB of RAM (Muse Glimmer 1.5: 1,048,576 on the cards);

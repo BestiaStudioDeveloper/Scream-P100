@@ -104,6 +104,27 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **22 Dec 2026 (afternoon):** 🌀 **Mistral 5 Nano reads 28 % faster at the same power.** At 125 W, from empty expert slots, FP32 and in brackets the
+  opt-in fast reading: 4,198 tokens 718 -> 780 tok/s (966 -> 1,070), 33,577 tokens 768 -> 980 (1,156 -> 1,440), a 223,936-token document
+  323 -> 250 s (208 -> 173), a 459,080-token one 12.1 -> 9.4 min (7.8 -> 6.8), the same answers to the two hidden facts. Writing code 95 tok/s.
+    - **The power limit decides.** While it reads, a P100 at 125 W runs below its clock, so work moved into idle gaps lengthens
+      everything else: the experts on a stream beside the mixer gave the right bits and not one tok/s, and were dropped. What is left is to do less.
+    - **relu²'s zeros.** Counted on a 33k read: 14 % of an expert's hidden units are on, 30 % where any of four picks counts, 24 % in the dense
+      feed-forward blocks, 52 % in the shared expert. The experts' DOWN product skips a unit that is 0 for the four picks of a warp: the same bits, 13.7 -> 8.7 ms a
+      layer's chunk (FP16 8.1 -> 6.0); 782 -> 812 tok/s at 33k.
+    - **Attention as tiled products**: a token's 8 heads by 256 keys of its list, 16 dimensions a step through shared memory, 32 sums a lane.
+      36.2 -> 9.3 ms a chunk (the FP16 kernel: 18.0), so both modes use it; 812 -> 900 tok/s. The lists of neighbouring tokens overlap too
+      little to share a tile (two tokens touch 1.4-1.7 x 2,048 keys).
+    - **The indexer** the same way, 112 -> 68 ms a chunk at 230k; GDP's rows laid out without bank conflicts (4.1 -> 2.7 ms) and its
+      convolution with the tokens side by side (1.26 -> 0.33 ms), both the same bits; 900 -> 922.
+    - **Chunks of 4,096**: tiles of 32 picks 82 % full instead of 70 %, and a group's experts are copied once for up to 24,576 tokens; 922 -> 980. Chunks of 6,144 and
+      groups of 8 gave no more.
+    - **The read's buffers** (1.4 GiB a card for such chunks) are borrowed from the expert slots for the read and given back (`M5N_PF_POOL`), so writing has
+      510 more halves of experts a card in VRAM than this morning: code 94 -> 96 tok/s over 1,024 tokens (the builds in turn),
+      the same bits.
+    - **Quality**, seven real texts, 57,337 positions, the NLL of the text's own next token: FP32 with the new kernels against the old ones
+      +0.000003 ± 0.00003, the same top token at 99.9 %; fast reading against FP32 +0.0006 ± 0.0003 (English +0.0004 ± 0.0004, the smaller language +0.0007 ± 0.0004,
+      code +0.0011 ± 0.0009).
 - **22 Dec 2026 (night):** 🌀 **Mistral 5 Nano: fast reading as a switch, faster writing, faster FP32 reading.** At 125 W, from
   empty expert slots, the current upload:
     - **`M5N_PF_HALF=1`, lossy, off by default.** A P100 runs FP16 at twice its FP32 rate, but only through paired `HFMA2`
@@ -128,7 +149,8 @@ some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
       or two of the window's tokens a tile, the window as CUDA graphs, its experts beside the mixer with the resident ones first).
       The server now drafts from the conversation by default (`M5N_LOOKUP=3`) and takes a draft only where the measured cost of a
       window says it pays: adding docstrings to a Python file 88 -> 114 tok/s, quoting 78 -> 94.5, prose and new code unchanged,
-      summaries 1 % slower, the same answers. The MTP head stays off: its first draft stands 60-90 % of the time on code, but the
+      summaries 1 % slower (corrected the same afternoon: those runs covered only the start of the replies; whole replies 86 -> 107, 85 -> 90,
+      the same text with and without drafts). The MTP head stays off: its first draft stands 60-90 % of the time on code, but the
       head costs 1.5 ms and more a window.
     - Tried and dropped: an FP16 route from nibble to float (other bits), groups of 9 chunks (+1 %, but a stopped read ends only at a
       group's end).

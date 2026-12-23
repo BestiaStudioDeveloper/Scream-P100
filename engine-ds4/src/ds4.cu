@@ -1515,7 +1515,7 @@ struct Engine {
         for (; S.id >= 0 && !cpub->done(S.id); nap()) give(K, false);
     }
     // slice i's part (0: the attention's, 1: the FFN's) of the other card's tokens goes there as f16 rows, their powers of two behind them
-    static constexpr size_t PROW = N * 2 + 4;   // bytes a token
+    static constexpr size_t PROW = N * 2 + 16;   // bytes a token (a slice may begin at any token: aligned for all of them)
     void send_part(Card& K, int b, int i) {
         Pf& P = K.pf;
         const Span o = own(1 - K.c, i);
@@ -1544,7 +1544,7 @@ struct Engine {
             if (!r) continue;
             CK(cudaStreamWaitEvent(P.up, P.ev_yc[i], 0));   // the last layer's have been read
             __half* y = P.yd + y_at(K.c, i) * N;
-            if (fetchers) k_fetch<<<1, 1024, 0, P.up>>>((const uint4*) (S.row + j), (uint4*) (P.yr + o.a), (unsigned) (n + 3) / 4), k_fetch<<<fetchers, 1024, 0, P.up>>>((const uint4*) (S.y + r0 * N), (uint4*) y, (unsigned) r * (N / 8));
+            if (fetchers) k_fetch<<<1, 1024, 0, P.up>>>(S.row + j, P.yr + o.a, (unsigned) n), k_fetch<<<fetchers, 1024, 0, P.up>>>((const uint4*) (S.y + r0 * N), (uint4*) y, (unsigned) r * (N / 8));
             else CK(cudaMemcpyAsync(P.yr + o.a, S.row + j, n * 4, cudaMemcpyHostToDevice, P.up)), CK(cudaMemcpyAsync(y, S.y + r0 * N, r * N * 2, cudaMemcpyHostToDevice, P.up));
             CK(cudaEventRecord(P.ev_y[i], P.up));
         }

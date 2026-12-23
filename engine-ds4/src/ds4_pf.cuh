@@ -67,7 +67,7 @@ __device__ __forceinline__ void tile_run(int ns, bool act, const uint32_t (&ws)[
 #pragma unroll
                 for (int j = 0; j < 4; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(b[j]), acc[i][j]);
         }
-        if ((s & 7) == 7)
+        if ((s & 7) == 7 || s + 1 == ns)
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -157,7 +157,7 @@ __device__ __forceinline__ void tile8(int ncols, bool act, const uint32_t (&ws)[
 #pragma unroll
                 for (int j = 0; j < 8; ++j) acc[i][j] = __hfma2(as_h2(a[i]), as_h2(b[j]), acc[i][j]);
         }
-        if (s % (HI / CS) == HI / CS - 1)
+        if (s % (HI / CS) == HI / CS - 1 || s + 1 == ns)
 #pragma unroll
             for (int i = 0; i < 8; ++i)
 #pragma unroll
@@ -269,6 +269,7 @@ __global__ void k_cp_rows(const unsigned* __restrict__ src, Ring rs, unsigned* _
 struct MoeTile { int u, o0, n, pad; };   // u: the expert's place in base[]
 constexpr int MPX = 128, MPL = 64, MPS = 32;
 constexpr float WSC = 64.f;              // weights are held times this in f16
+#ifndef DS41
 // DOWN 0: gate (blockIdx.z 0) gv[i] = silu(min(g, 10)) and up (1) uv[i] = clamp(u) * HSC, f16, one launch for both; 1: out[i] = weight *
 // down . gv[i], f32, with gv * uv in gv by then (k_mul_half)
 template <int TY, int DOWN, int MP>
@@ -449,10 +450,11 @@ __global__ void __launch_bounds__(BT, MB) k_moe8(const MoeTile* __restrict__ til
         }
     }
 }
-// g *= u, f16; a block 1024 values
-__global__ void __launch_bounds__(128) k_mul_half(__half* __restrict__ g, const __half* __restrict__ u) {
-    uint4* p = (uint4*) (g + (size_t) blockIdx.x * 1024) + threadIdx.x;
-    const uint4 a = *p, b = __ldg((const uint4*) (u + (size_t) blockIdx.x * 1024) + threadIdx.x);
+#endif
+// g *= u, f16; a block a pick's FEC values
+__global__ void __launch_bounds__(FEC / 8) k_mul_half(__half* __restrict__ g, const __half* __restrict__ u) {
+    uint4* p = (uint4*) (g + (size_t) blockIdx.x * FEC) + threadIdx.x;
+    const uint4 a = *p, b = __ldg((const uint4*) (u + (size_t) blockIdx.x * FEC) + threadIdx.x);
     *p = make_uint4(as_u32(__hmul2(as_h2(a.x), as_h2(b.x))), as_u32(__hmul2(as_h2(a.y), as_h2(b.y))), as_u32(__hmul2(as_h2(a.z), as_h2(b.z))), as_u32(__hmul2(as_h2(a.w), as_h2(b.w))));
 }
 // part[t] += the group's outputs of token t, in the order of its picks, each times its weight: a block of 256 a token. y: the products' f16 sums as they are
@@ -466,17 +468,18 @@ __global__ void __launch_bounds__(256) k_moe_sum(const SumRow* __restrict__ r, c
     for (int k = 0; k < TK; ++k) f[k] = 0.f, yp[k] = (const uint2*) (y + (size_t) R.pos[k] * N);
 #pragma unroll
     for (int k = 0; k < TK; ++k) if (k < R.n) f[k] = w[rows[R.pos[k]]] * (1.f / (HSC * WSC));
-    for (int i = threadIdx.x; i < N / 4; i += 512) {   // two steps' loads together
-        float4 s[2];
-        uint2 v[2][TK];
+    constexpr int J = N / 1024 % 2 ? N / 1024 : 2;
+    for (int i = threadIdx.x; i < N / 4; i += 256 * J) {   // two steps' loads together (V4.1: all five)
+        float4 s[J];
+        uint2 v[J][TK];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < J; ++j) {
             s[j] = o[i + 256 * j];
 #pragma unroll
             for (int k = 0; k < TK; ++k) if (k < R.n) v[j][k] = __ldg(yp[k] + i + 256 * j);
         }
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
+        for (int j = 0; j < J; ++j) {
 #pragma unroll
             for (int k = 0; k < TK; ++k) if (k < R.n) {
                 const float2 a = __half22float2(as_h2(v[j][k].x)), b = __half22float2(as_h2(v[j][k].y));
@@ -497,41 +500,41 @@ __global__ void __launch_bounds__(256) k_add_host(const float* h, float* __restr
 
 // a slice's streams with a sublayer's output: the cards' parts (f16 rows, their powers of two behind them) and the CPU's sums, y[row[t] - r0] for the tokens
 // with row[t] >= 0 (row null: none)
-__global__ void __launch_bounds__(1024) k_join_half(const __half* __restrict__ p0, const float* __restrict__ x0, const __half* __restrict__ p1, const float* __restrict__ x1,
+__global__ void __launch_bounds__(BN) k_join_half(const __half* __restrict__ p0, const float* __restrict__ x0, const __half* __restrict__ p1, const float* __restrict__ x1,
                                                     const __half* __restrict__ y, const int* __restrict__ row, int r0, float* __restrict__ st,
                                                     const float* __restrict__ hw, float* __restrict__ rs, float eps) {
-    __shared__ float red[32];
+    __shared__ float red[BW];
     const size_t t = blockIdx.x;
     const float f0 = x0[t], f1 = x1[t];
     const int r = row ? row[t] : -1;
-    float full[4];
+    float full[PN];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const size_t i = t * N + threadIdx.x + 1024 * j;
+    for (int j = 0; j < PN; ++j) {
+        const size_t i = t * N + threadIdx.x + BN * j;
         full[j] = __half2float(p0[i]) * f0 + __half2float(p1[i]) * f1;
-        if (r >= 0) full[j] += __half2float(y[(size_t) (r - r0) * N + threadIdx.x + 1024 * j]);
+        if (r >= 0) full[j] += __half2float(y[(size_t) (r - r0) * N + threadIdx.x + BN * j]);
     }
-    hc_write(full, st + t * HC * N, hw + t * 20, rs + t, eps, red);
+    hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
 // the same where only this card keeps the tokens' streams: its own part as it is
-__global__ void __launch_bounds__(1024) k_join_own(const float* __restrict__ part, const __half* __restrict__ p1, const float* __restrict__ x1, const __half* __restrict__ y,
+__global__ void __launch_bounds__(BN) k_join_own(const float* __restrict__ part, const __half* __restrict__ p1, const float* __restrict__ x1, const __half* __restrict__ y,
                                                    const int* __restrict__ row, int r0, float* __restrict__ st, const float* __restrict__ hw, float* __restrict__ rs, float eps) {
-    __shared__ float red[32];
+    __shared__ float red[BW];
     const size_t t = blockIdx.x;
     const float f1 = x1[t];
     const int r = row ? row[t] : -1;
-    float full[4];
+    float full[PN];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const size_t i = t * N + threadIdx.x + 1024 * j;
+    for (int j = 0; j < PN; ++j) {
+        const size_t i = t * N + threadIdx.x + BN * j;
         full[j] = part[i] + __half2float(p1[i]) * f1;
-        if (r >= 0) full[j] += __half2float(y[(size_t) (r - r0) * N + threadIdx.x + 1024 * j]);
+        if (r >= 0) full[j] += __half2float(y[(size_t) (r - r0) * N + threadIdx.x + BN * j]);
     }
-    hc_write(full, st + t * HC * N, hw + t * 20, rs + t, eps, red);
+    hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
-// f16 rows in the products' order (k_rows_half<1>'s): columns 4i + 1 and 4i + 2 change places. grid (n / 1024)
+// f16 rows in the products' order (k_rows_half<1>'s): columns 4i + 1 and 4i + 2 change places. grid (values / 1024)
 __global__ void __launch_bounds__(128) k_pairs(const __half* __restrict__ x, __half* __restrict__ o) {
-    for (int i = blockIdx.x * 512 + threadIdx.x; i < (int) (blockIdx.x + 1) * 512; i += 128) {
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < (int) (blockIdx.x + 1) * 256; i += 128) {
         const uint2 v = __ldg((const uint2*) x + i);
         ((uint2*) o)[i] = make_uint2((v.x & 0xffffu) | (v.y << 16), (v.x >> 16) | (v.y & 0xffff0000u));
     }
@@ -641,7 +644,7 @@ __global__ void __launch_bounds__(256) k_qh(const __half* __restrict__ q, const 
     }
 #pragma unroll
     for (int i = 0; i < L; ++i) ss = fmaf(v[i], v[i], ss);
-    const float x1 = xs[t] * (1.f / GSC), sc = x1 * rsqrtf(wsum(ss) * x1 * x1 / HD + eps);
+    const float x1 = xs[t] * (1.f / GSC), sc = V41 ? x1 : x1 * rsqrtf(wsum(ss) * x1 * x1 / HD + eps);
 #pragma unroll
     for (int i = 0; i < L; ++i) v[i] *= sc;
     if (lane * L >= HD - RD)

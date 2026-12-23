@@ -4,7 +4,8 @@
 //   logits.bin   every position's logits (float32, n x n_vocab)
 //   <name>.bin   every graph tensor whose name starts with one of the given prefixes (float32 as ggml holds it), e.g.
 //                l_out-3 (the 3 HC streams after block 3: ne0 = 3 streams, then n_embd x n_tokens)
-//   ref_dump MODEL.gguf OUT (--prompt TEXT | --tokens FILE) [--names l_out-,result_norm] [--threads N] [--ctx N]
+//   ref_dump MODEL.gguf OUT (--prompt TEXT | --tokens FILE) [--names l_out-,result_norm] [--threads N] [--ctx N] [--last N]
+//            [--extra FILE.gguf]   one more file beside the model's shards (DeepSeek V4.1's Engram table)
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -64,13 +65,14 @@ int main(int argc, char** argv) {
     const std::string model_path = argv[1];
     Dump d;
     d.dir = argv[2];
-    std::string prompt, tok_file, names = "l_out-,result_norm";
+    std::string prompt, tok_file, extra, names = "l_out-,result_norm";
     int threads = 16, n_ctx = 8192, last = 0;
     for (int i = 3; i + 1 < argc; i += 2) {
         const std::string a = argv[i];
         if (a == "--prompt") prompt = argv[i + 1];
         else if (a == "--tokens") tok_file = argv[i + 1];
         else if (a == "--names") names = argv[i + 1];
+        else if (a == "--extra") extra = argv[i + 1];
         else if (a == "--threads") threads = atoi(argv[i + 1]);
         else if (a == "--ctx") n_ctx = atoi(argv[i + 1]);
         else if (a == "--last") last = atoi(argv[i + 1]);   // only the last N positions' logits (0: all)
@@ -84,7 +86,17 @@ int main(int argc, char** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = 0;
     mp.use_extra_bufts = false;   // no MXFP4 repacking: it copies ~50 GB of experts into anonymous memory (18 Dec: swap beside q4e)
-    llama_model* model = llama_model_load_from_file(model_path.c_str(), mp);
+    std::vector<std::string> files = {model_path};
+    if (const size_t at = model_path.find("-00001-of-"); at != std::string::npos)
+        for (int i = 2, n = atoi(model_path.c_str() + at + 10); i <= n; ++i) {
+            char no[16];
+            std::snprintf(no, sizeof no, "%05d", i);
+            files.push_back(std::string(model_path).replace(at + 1, 5, no));
+        }
+    if (!extra.empty()) files.push_back(extra);
+    std::vector<const char*> paths;
+    for (auto& p : files) paths.push_back(p.c_str());
+    llama_model* model = extra.empty() ? llama_model_load_from_file(model_path.c_str(), mp) : llama_model_load_from_splits(paths.data(), paths.size(), mp);
     if (!model) return 1;
     const llama_vocab* vocab = llama_model_get_vocab(model);
     const int n_vocab = llama_vocab_n_tokens(vocab);

@@ -11,7 +11,7 @@ struct Drafts {
     int nmtp, lookup;   // the most drafts from the head, from the conversation
     float gate = 0;     // tests: > 0: the head's drafts of at least this probability, no costs weighed
     static constexpr int PB = 10;
-    double c[TW + 1] = {0, 26, 40, 55, 70}, cm = 1.6;
+    double c[5] = {0, 26, 40, 55, 70}, cm = 1.6;
     double hit[17], all[17], ph[PB], pa[PB];
     long n_lk = 0, a_lk = 0, n_mt = 0, a_mt = 0, rounds = 0, wn[TW + 1] = {}, tried[PB] = {}, stood[PB] = {};
     Drafts(Engine& e, int m, int l) : E(e), nmtp(e.mtp ? std::min(m, TW - 1) : 0), lookup(l) {

@@ -14,5 +14,6 @@ export M5N_MTP="${M5N_MTP:-0}"
 # drafts from the conversation itself, checked in windows: the same answers, faster where a reply repeats the conversation (0: none)
 export M5N_LOOKUP="${M5N_LOOKUP:-3}"
 # prompts are read in FP16 with short sums, 1.5x faster than FP32 with no loss we can measure; M5N_PF_HALF=0: in FP32 (README.md, "Reading in FP16 or FP32")
-export M5N_PF_HALF="${M5N_PF_HALF:-1}"
+# auto: FP16 if the engine was built for sm_60, FP32 if not (a GP102 or GP104 runs FP16 at 1/64 of its FP32 rate)
+export M5N_PF_HALF="${M5N_PF_HALF:-auto}"
 exec "${PY:-python3}" "$D/serve/m5n_server.py" "$@" --engine "${M5N_BIN:-$D/m5n}" --tok "${M5N_TOK:-$D/serve/m5n_tok}"

@@ -198,6 +198,9 @@ same either way. The FP32 read is one variable away, 1.5x slower, and gives the 
 M5N_PF_HALF=0 PY=python3 bash engine-m5n/serve/run_server.sh --model ...     # read in FP32
 ```
 
+An engine built for other cards (`ARCH=sm_61`) reads in FP32 by default: `run_server.sh` sets `M5N_PF_HALF=auto`, which is FP16 on an sm_60
+build only. The engine's log says which one it took (`chunks of 4096 tokens, read in FP32`).
+
 **What FP16 costs: nothing we can measure.** Seven real texts of 8,192 tokens, each read both ways. At every position we compared how well the read predicts the text's own
 next token (its negative log likelihood, NLL; lower is better; `M5N_NLL=1` and `tools/nll.py` repeat it on your texts):
 
@@ -265,6 +268,7 @@ numbers are in [docs/HISTORY.md](../docs/HISTORY.md#older-news).
 
 ```bash
 bash engine-m5n/build.sh                       # -> engine-m5n/m5n (~1 minute; waits while free RAM is low)
+ARCH=sm_61 bash engine-m5n/build.sh            # Titan Xp and other GP102 / GP104 cards ("Other cards" below)
 L=/path/to/llama.cpp
 g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/serve/m5n_tok engine-m5n/serve/m5n_tok.cpp \
     -L$L/build/bin -lllama -Wl,-rpath,$L/build/bin
@@ -278,13 +282,14 @@ g++ -O2 -std=c++17 -I$L/include -I$L/ggml/include -o engine-m5n/ref/ref_dump eng
 
 We build and test on the P100 (sm_60) only. Two reports from other machines:
 
-- **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `main` at `90f961a` with
-  `-arch=sm_61` in `build.sh` and nothing else changed. At `-c 65536` with `M5N_EMB_RAM=0`, 180 W a card, PCIe 3.0 x16 with P2P and
-  64 GB of RAM (47 GB in use): **70.8 tok/s** writing (median of six 400-token replies, wall clock), 66.8 after a 2,350-token
-  prompt, **903 tok/s** reading a 14,190-token prompt in FP32, 24 of 24 on a small coding test. About 30 % of the experts fit on
-  each card. Not compared with llama.cpp's logits.
-  **Set `M5N_PF_HALF=0` on these cards:** since 22 Dec `run_server.sh` reads prompts in FP16, which a GP102 or GP104 runs at 1/64 of its
-  FP32 rate.
+- **Two Titan Xp 12 GB** (sm_61; dexmac221, [#81](https://github.com/Megla123/Scream-P100/issues/81)): `ARCH=sm_61 bash engine-m5n/build.sh`,
+  which also makes FP32 the default read. (A GP102 or GP104 runs FP16 at 1/64 of its FP32 rate: on these cards the default sm_60 build,
+  reading in FP16, takes a 2,355-token prompt at 42 tok/s, the sm_61 one at 866.) `main` at `7c2e429` with `-c 65536` and `M5N_EMB_RAM=0`,
+  180 W a card, PCIe 3.0 x16 with P2P and 64 GB of RAM (47 GB in use): **79.6 tok/s** writing (median of six 400-token replies, wall
+  clock; 70.8 at `90f961a`), 70.7 after a 2,355-token prompt, **1,137 tok/s** reading a 14,197-token prompt (903 at `90f961a`). About
+  33 % of the experts fit on each card. Against llama.cpp's logits on the same file (its CPU path, on a Xeon without AVX2): mean KL
+  0.0003–0.0024, the same top-1 on 20/20, 36/36 (short prose), 152/152 (code) and 60/64 positions (the 4,198-token document; in the
+  other four llama.cpp's logits of the two candidates are within 0.14). 24 of 24 on a small coding test at `90f961a`, not repeated since.
 - **Two P100 without P2P** (Dell R740; propane865, [#78](https://github.com/Megla123/Scream-P100/pull/78)): the engine finds that a test store between
   the cards does not arrive and exchanges through mapped host memory. A 4,198-token prompt read in chunks at 773 tok/s, and
   its 128 greedy tokens were the same as with the prompt read one token at a time (83 tok/s).
@@ -342,7 +347,7 @@ M5N_SWEEP_COLD=1 GEN=4 LAST=4 M5N_CHUNK=2048 bash engine-m5n/tools/sweep.sh NANO
 |---|---|---|
 | `M5N_CHUNK` | 0 (test program), 4096 (`run_server.sh`) | prompts in chunks of this many tokens; 0: one token at a time |
 | `M5N_XS` | 2 | reading: the GEMM before each exchange in this many token slices of 1,024 or more, each copied while the next computes (1: one GEMM, then the copy); the same logits |
-| `M5N_PF_HALF` | 1 (`run_server.sh`), 0 (test program) | [the prompt read](#reading-in-fp16-the-default-or-fp32-a-switch): 1: a chunk's dense products and experts in FP16 with short sums; 0: FP32. Parts of the FP16 read: `M5N_PF_MOEH` (2; 1: the first half2 expert kernel, 0: FP32), `M5N_PF_ATTNH`, `M5N_PF_IDXH` (1; 0: FP32; only without the tiled attention and indexer) |
+| `M5N_PF_HALF` | auto (`run_server.sh`: 1 on an sm_60 build, 0 on any other), 0 (test program) | [the prompt read](#reading-in-fp16-the-default-or-fp32-a-switch): 1: a chunk's dense products and experts in FP16 with short sums; 0: FP32. Parts of the FP16 read: `M5N_PF_MOEH` (2; 1: the first half2 expert kernel, 0: FP32), `M5N_PF_ATTNH`, `M5N_PF_IDXH` (1; 0: FP32; only without the tiled attention and indexer) |
 | `M5N_HG`, `M5N_DNR`, `M5N_UP64`, `M5N_RSPLIT` | 2, 1, 1, 1 | the FP16 read: the dense products (2: `k_hgc`, FP16 sums of 128 columns; 3: added up in FP32; 0: cuBLAS Hgemm, one chain); the experts' DOWN by row pairs (0: column pairs); their UP in tiles of 64 picks (0: 32, the same bits); the router's and latents' products split between the cards (2: the FP32 read too, other last bits: cuBLAS takes another kernel for 2,048 tokens or fewer, `bench/mb_pol.cu`; 0: neither) |
 | `M5N_RT_KEEP`, `M5N_RUN_COPY`, `M5N_NQ` | 1, 1, 112 | both reads, the same bits: a group's first picks computed once; neighbouring expert halves in one copy; the indexer's queries a step |
 | `M5N_LM`, `M5N_LM_PF`, `M5N_LM_EVEN` | 6, 1, 1 | up to this many chunks a group read layer by layer (1: chunk by chunk, the same bits; 9 reads another 1 % faster, but a stopped read ends only at a group's end); the next block's experts copied while the group's other chunks run (0: off); the last two groups share the rest evenly (0: off) |

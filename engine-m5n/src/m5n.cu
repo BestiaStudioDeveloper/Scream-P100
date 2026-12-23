@@ -59,6 +59,14 @@ using q4e::GTensor;
 
 static double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 static const char* env(const char* k) { return std::getenv(k); }
+#ifndef M5N_ARCH
+#define M5N_ARCH 60   // build.sh's ARCH: the cards the engine is built for
+#endif
+// M5N_PF_HALF: prompts read in FP16 (1) or FP32 (0, and unset). auto (run_server.sh): FP16 on sm_60 only, the other Pascal cards run it at 1/64
+static int pf_half_env() {
+    const char* v = env("M5N_PF_HALF");
+    return !v ? 0 : !std::strcmp(v, "auto") ? (M5N_ARCH == 60) : atoi(v);
+}
 static int f2i(float f) { int i; std::memcpy(&i, &f, 4); return i; }
 static float bf2f_host(uint16_t u) { const uint32_t v = (uint32_t) u << 16; float f; std::memcpy(&f, &v, 4); return f; }
 
@@ -3280,8 +3288,8 @@ static void alloc_pf(Model& M, int c, int TC) {
     cublasSetStream(P.cb, K.st);
     CK(cudaStreamSynchronize(K.st));
     if (c == 0)
-        std::fprintf(stderr, "m5n: chunks of %d tokens: %.0f MiB a card%s (staging %d halves a group)\n", TC,
-                     (P.pool ? pf_layout(K, M.ctx, TC, env("M5N_PF_HALF") && atoi(env("M5N_PF_HALF")), nullptr) : K.vram - before) / 1048576.0,
+        std::fprintf(stderr, "m5n: chunks of %d tokens, read in %s: %.0f MiB a card%s (staging %d halves a group)\n", TC, pf_half_env() ? "FP16" : "FP32",
+                     (P.pool ? pf_layout(K, M.ctx, TC, pf_half_env() != 0, nullptr) : K.vram - before) / 1048576.0,
                      P.pool ? ", from the expert slots while a prompt is read" : "", P.nstg);
 }
 // #76: ggml-org's mtp-<model file name> beside the model is its MTP layer since the re-upload of 18-19 Dec; read through
@@ -3437,7 +3445,7 @@ static void engine_env(Engine& E) {
     if (const char* v = env("M5N_XS")) E.xs = std::max(1, atoi(v));
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
-    if (const char* v = env("M5N_PF_HALF")) E.pf_half = atoi(v);
+    E.pf_half = pf_half_env();
     if (const char* v = env("M5N_HG")) E.hg = atoi(v);
     if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
     if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);
@@ -3968,7 +3976,7 @@ int main(int argc, char** argv) {
     if (const char* v = env("M5N_XS")) E.xs = std::max(1, atoi(v));
     if (const char* v = env("M5N_READ_TOPK")) E.read_topk = std::min(TK, std::max(1, atoi(v)));
     if (const char* v = env("M5N_READ_RES")) E.read_res = atoi(v);
-    if (const char* v = env("M5N_PF_HALF")) E.pf_half = atoi(v);
+    E.pf_half = pf_half_env();
     if (const char* v = env("M5N_HG")) E.hg = atoi(v);
     if (const char* v = env("M5N_UP64")) E.up64 = atoi(v);
     if (const char* v = env("M5N_RUN_COPY")) E.run_copy = atoi(v);

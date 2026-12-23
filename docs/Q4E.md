@@ -641,7 +641,8 @@ products with fewer instructions around them:
 | 8,200 tokens | 1,876 | **2,045** |
 | 36,391 tokens | 1,985 | **2,119** |
 | 137,446 tokens | 1,864 | **2,040** |
-| 102,686 tokens, through the server, three slots at 768k | 1,871 | **2,011** |
+| 36,406 tokens, through the server, three slots at 768k | 1,904 | **2,060** |
+| 102,686 tokens, the same | 1,871 | **2,011** |
 
 The sums' last bits change, the quality does not. Against the exact read in windows (`Q4E_PF=0`), 64 pieces of 700 tokens: KL
 median 0.0013 (before 0.0030), mean 0.0066 (0.0076), the same most likely token in 62 of 64 (63). All 120 codes hidden in two

@@ -104,6 +104,13 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **23 Dec 2026:** 🚀 **q4e reads prompts 7-10 % faster at the same 125 W.** The read's f16 products go through `k_gemm3`, the kernel
+  engine-mg made out of q4e's: weights decoded with one fused multiply-add from f16 subnormals, tiles of 128 x 128 for the big
+  matrices, and `tools/sassfix.py` behind ptxas for the register banks. 36,406 tokens through the server 1,904 -> **2,060 tok/s**,
+  137,446 tokens in 67.4 s (73.7). The sums' last bits change: against the exact read the KL divergence is smaller than before
+  (median 0.0013, was 0.0030), and all 120 codes hidden in 103k and 112k tokens come back. `Q4E_PF_G3=0` gives the old bits.
+  Tried and left out: f16 sums over 128 columns (+1 %, farther from the exact read), bigger expert tiles (+11 % alone, nothing in
+  the engine), wider tiles for the f32 router (slower). Details in [docs/Q4E.md](Q4E.md#a-faster-product-for-reading-23-dec-2026).
 - **22 Dec 2026 (night):** 🔆 **Muse Glimmer 1.5 reads 5 % faster.** At 125 W, the builds in turn: 3,635 tokens 414-423 -> 433-440 tok/s,
   32,715 tokens 379 -> 401. Through the server with the opt-in 185 W while reading: 4,043 tokens 460 -> 486, 30,543 tokens 428 -> 455,
   98,353 tokens 376 -> 405.

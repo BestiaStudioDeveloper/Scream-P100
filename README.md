@@ -4,7 +4,7 @@
 
 **Big MoE and dense models on two retired Tesla P100s. Loud fans, fast tokens.**
 
-[![Scream P100 on two Tesla P100 16 GB, seven models on six engines: Qwen4-35B-A3B on q4e, our own engine, at 156 tok/s writing, 300-312 on code edits and 1,857 reading a 36k prompt (2,239 with the opt-in 185 W while reading), or four chats at once at 220 tok/s; Inkling 2 Mini at 99 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2; Muse Glimmer 1.5 30B at 88 with its DFlash 2 drafter and 433 (486 with the opt-in 185 W while reading) with 1M context on its own engine; Mistral 5 Nano at 101 and 1,490 (990 in FP32) on its own engine; Qwen4 on two Tesla M40, and contributors' P40, P5000, K6000 and MI25 builds](docs/scream-p100-1222i.jpg)](#-engines-and-models-at-a-glance)
+[![Scream P100 on two Tesla P100 16 GB, eight models on seven engines: Qwen4-35B-A3B on q4e, our own engine, at 153 tok/s writing, 300-312 on code edits and 2,067 reading a 36k prompt (2,406 with the opt-in 185 W while reading), or four chats at once at 220 tok/s; Inkling 2 Mini at 99 and 1,031 on its own engine; Qwen3.8-Flash-Next 125B and Edge0-145B at 55-74 and 691-1,012 on strata-split-2; Muse Glimmer 1.5 30B at 88 with its DFlash 2 drafter and 433 (486 with the opt-in 185 W while reading) with 1M context on its own engine; Mistral 5 Nano at 101 and 1,490 (990 in FP32) on its own engine; DeepSeek V4 Flash 284B at 50 and 974 on its own engine, a test build; Qwen4 on two Tesla M40, and contributors' P40, P5000, K6000 and MI25 builds](docs/scream-p100-1223.jpg)](#-engines-and-models-at-a-glance)
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![GPU: 2× Tesla P100](https://img.shields.io/badge/GPU-2%C3%97%20Tesla%20P100%2016%20GB-76b900?logo=nvidia&logoColor=white)
@@ -29,8 +29,8 @@
     - `ds4` for DeepSeek V4 Flash, 284B (new, test build);
     - `engine-hy4` for Hy4 flash (test build).
   - `strata-split-2` is a P100 port of Strata's split engine, for Qwen3.8-Flash-Next 125B and Edge0-145B.
-- ⚡ **Fast on old cards:** Qwen4-35B-A3B writes **156 tok/s**, edits code at **300 / 312** and reads a 36k prompt at
-  **1,857 tok/s** at 125 W a card (2,239 with the opt-in `Q4E_READ_POWER=185`): 3.7× llama.cpp's writing on the same two cards.
+- ⚡ **Fast on old cards:** Qwen4-35B-A3B writes **153 tok/s**, edits code at **300 / 312** and reads a 36k prompt at
+  **2,067 tok/s** at 125 W a card (2,406 with the opt-in `Q4E_READ_POWER=185`): 3.6× llama.cpp's writing on the same two cards.
   Inkling 2 Mini writes 99.3 tok/s (7.6×) and reads 1,031. Mistral 5 Nano, a 95B MoE with about half of its experts in RAM, writes
   **101** and reads a 33.6k prompt at **1,490**. Muse Glimmer 1.5, a dense 30B, writes **88** and reads 433.
   🆕 DeepSeek V4 Flash, a 284B MoE with 97 GB of weights, writes **50** and reads 16k tokens at **974** (test build).
@@ -39,9 +39,9 @@
 - 🔒 **Your power settings stay yours:** no engine changes the cards' power limits unless you ask it to. Raising them while a
   long prompt is read is a switch you turn on (`Q4E_READ_POWER`, `M5N_READ_POWER`, `MG_READ_POWER`), never a default.
 - 🎯 **Exact by default:** every speedup was checked against the build before it, the same tokens and first-token logits
-  (KL 0). Two defaults of 22 Dec are not the same to the bit, and say so. Neither has a loss we can measure, and a switch brings the
+  (KL 0). Three defaults of 22-23 Dec are not the same to the bit, and say so. None has a loss we can measure, and a switch brings the
   earlier read back: Mistral 5 Nano reads prompts in FP16 (`M5N_PF_HALF=0`: FP32), Muse Glimmer 1.5 with kernels that add in another
-  order (`MG_PF3=0 MG_FA=1`). The few lossy options are off unless you set them.
+  order (`MG_PF3=0 MG_FA=1`), Qwen4-35B-A3B with an f16 product that rounds differently (`Q4E_PF_G3=0`). The few lossy options are off unless you set them.
 - 👥 **Ready to serve:**
   - an OpenAI-compatible API, pictures and tool calls;
   - up to 786,432 tokens of context in 64 GB of RAM (Muse Glimmer 1.5: 1,048,576 on the cards);
@@ -66,7 +66,7 @@ Each row ran the same kinds of test:
 
 | Engine | Model | ✍️ Writing | ✏️ Edits (Py / Md) | 📖 Reading | Context | RAM | Answers |
 |---|---|---:|---:|---:|---|---|---|
-| 🆕 **`q4e`**, our own engine,<br>**one chat or four at once**<br>`bash engine-q4e/build.sh` | [**Qwen4-35B-A3B**](docs/Q4E.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active<br>4 chats at once: **220 tok/s** in all ¹ | **156.3** ¹ | **300 / 312** ¹ | **1,857** ¹<br>2,239 with `Q4E_READ_POWER=185` | 768k | 64 GB | exact |
+| 🆕 **`q4e`**, our own engine,<br>**one chat or four at once**<br>`bash engine-q4e/build.sh` | [**Qwen4-35B-A3B**](docs/Q4E.md) · UD-Q4_K_XL<br>Alibaba, 35B MoE, 3B active<br>4 chats at once: **220 tok/s** in all ¹ | **153.0** ¹ | **300 / 312** ¹ | **2,067** ¹<br>2,406 with `Q4E_READ_POWER=185` | 768k | 64 GB | KL 0.001 against llama.cpp |
 | **`strata-split-2` · q35**<br>`MODEL=q35 bash build.sh` | [Qwen4-35B-A3B](docs/QWEN4-35B.md) · UD-Q4_K_XL<br>the split engine's build for it ⁴ | 151.5 | 272 / 281 | 1,718 | 768k | 64 GB | no lossy switch |
 | **`ink2`**, our own engine<br>`engine-inkling2/` | [**Inkling 2 Mini**](docs/INKLING2.md) · NVFP4<br>Thinking Machines, 26.4B looped MoE | 81.4 ²<br>**99.3** on its own prompts | 170.6 / 167.6 | 796 ²<br>**1,031** on a 4k prompt | 256k / 512k | small: the model is in VRAM | exact |
 | 🆕 **`mg`**, our own engine<br>`engine-mg/` | [**Muse Glimmer 1.5**](engine-mg/README.md) · Q4_K (INT4)<br>Meta, 30B **dense** | **88** ⁹<br>52 without drafts | 162 ⁹ | **433** ⁹<br>401 on a 32.7k prompt<br>486 / 455 with `MG_READ_POWER=185` | **1M** | small: the model is in VRAM | KL 0.0009-0.003 against llama.cpp |
@@ -90,10 +90,12 @@ other cards from those cards' own settings.
 On the same two P100s, llama.cpp writes Qwen4-35B-A3B at 42 tok/s and reads at 554. It does Inkling 2 Mini at 13 and 143.
 Our setup before the split engine (Strata 0.2.9's layer split with our P100 kernels) wrote Flash-Next IQ3_S at 47-55 tok/s and read it at 620-650.
 
-¹ q4e through Strata v0.2.9's server with the configs `setup.sh` writes, with Qwen's MTP update of 7 Dec. On 17 Dec 2026
-one chat at a time (`profile-one.json`) read the 36k prompt at 1,857 tok/s with the cards at 125 W and at **2,239** with
-`Q4E_READ_POWER=185` (the engine raises the cards' limit while it reads a long prompt; opt-in, it needs sudo for
-`nvidia-smi`), the four-chat config (`profile.json`) at 1,761 / 2,076; fresh writing 156.3, right after the long read 131.
+¹ q4e through Strata v0.2.9's server with the configs `setup.sh` writes, with Qwen's MTP update of 7 Dec. On 23 Dec 2026
+one chat at a time (`profile-one.json`) read the 36k prompt at **2,067 tok/s** with the cards at 125 W, the four-chat config
+(`profile.json`) at 1,917. The **2,406** with `Q4E_READ_POWER=185` (the engine raises the cards' limit while it reads a long prompt;
+opt-in, it needs sudo for `nvidia-smi`) is our own profile's, three slots at 768k in chunks of 4,096, which reads at 2,060 at 125 W.
+Fresh writing 153.0, right after the long read 128 (17 Dec: 156.3 and 131; the writing is the same code, but after the new read some
+of the 12 test replies are worded differently, and one that wrote at 184 is now another text at 163).
 Sampled replies (temperature 0.7) write at 141 tok/s since 22 Dec, 122 before.
 Code edits 300 / 312 and four chats at once (220 tok/s in all for four fresh answers, 285 for four code edits, each answer
 bit for bit the one it gets alone) are from 8 Dec. Its first tokens match llama.cpp's to a median KL of 0.0010.
@@ -143,7 +145,7 @@ The engines come from these places:
 
 - **Qwen4-35B-A3B** is the fastest. All of its experts fit on the cards, it has the longest context, and it needs only 64 GB of RAM.
   It runs on **q4e**, our own engine, in two configs that `setup.sh` writes:
-  - **one chat at a time** (`profile-one.json`): reads fastest, 1,857 tok/s on a 36k prompt at 125 W (2,239 with the opt-in `Q4E_READ_POWER=185`);
+  - **one chat at a time** (`profile-one.json`): reads fastest, 2,067 tok/s on a 36k prompt at 125 W (2,406 with the opt-in `Q4E_READ_POWER=185` ¹);
   - **four chats at once** (`profile.json`): a chat app and a coding agent together, each with its own drafts, every answer
     the one it gets alone.
   - Both read pictures. `strata-split-2`'s build for it is still here (`--engine split`).
@@ -337,7 +339,7 @@ Every number, including deep contexts, conversation reads and pictures, is in th
 | **Coder UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | the Coder's, exact | `build.sh --32g`, then `setup.sh /data/flash-next-q4-coder-32 --models /data/flash-next-q4/models --model q4_k_xl --coder --ram 32` | none | The Coder mask on UD-Q4_K_XL without the fast profile's lossy switches, on the low-RAM engine: the Coder's answers of 96 GB bit for bit (KL 0). Pins 19.6 GiB, at most 22.5 GiB with the engine's own memory. Writing 50.1 tok/s, code edits 70-75, a 36k read 987; 45 of 45 functions, 26 of 26 edits, 16 of 16 English questions. As the Coder, worse outside code. [Details](docs/GUIDE.md#32-gb-of-ram). |
 | ⚠️ **Fast UD-Q4_K_XL** | 96 GB | 512k | ⚠️ lossy | `setup.sh /data/flash-next-q4-fast --models /data/flash-next-q4/models --model q4_k_xl --fast` | none | The UD-Q4_K_XL file with the Coder mask, `FNX_ROUTE_PRIOR=1.0` and `FNX_ONEHOP=2`: 1.4x fresh writing, 2x code edits. **Answers are worded differently** from the exact profile; in our 87 code, edit and English tasks it did about as well (four loads: 0, 0, 2 and 0 failed tasks, the exact profile 1), but it may ignore instructions in other languages and is not repeatable at temperature 0. For code and English. [Details and warning](docs/GUIDE.md#fast-ud-q4_k_xl). |
 | ⚠️ **Fast UD-Q4_K_XL, 32 GB** | **32 GB** + the model on an SSD (uses up to 22.5 GiB) | 512k | ⚠️ lossy | `build.sh --32g`, then `setup.sh /data/flash-next-q4-32 --models /data/flash-next-q4/models --model q4_k_xl --fast --ram 32` | none | The fast profile on a 32 GB machine, with an engine of its own (`build-32g/`; the other profiles' engine is not touched): no expert pinned in RAM, the ones the cards do not hold come from the model files through a 17 GiB RAM tier. About as fast as with 96 GB when writing, reads 17 % slower; 45 of 45 functions, 16 of 16 English questions. Pins 19.6 GiB. 1.4x the Coder profile's fresh writing on 32 GB, 1.7-1.9x its code edits. [Details](docs/GUIDE.md#32-gb-of-ram). |
-| 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | exact; KL 0.001 against llama.cpp | `bash engine-q4e/build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on q4e, our own engine. Every expert fits on the cards: 156 tok/s writing, 300-312 on edits, 1,857 reading a 36k prompt (2,239 with the opt-in `Q4E_READ_POWER=185`), one chat at a time or four at once (220 in all). Also UD-Q3_K_XL, UD-Q5_K_XL and an abliterated UD-Q4_K_XL (`--quant`). Pictures, with the encoder on the CPU. [Details](docs/Q4E.md); on `strata-split-2`: [docs/QWEN4-35B.md](docs/QWEN4-35B.md). |
+| 🆕 [Unsloth **Qwen4-35B-A3B UD-Q4_K_XL**](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | **64 GB** | 768k | KL 0.001 against llama.cpp | `bash engine-q4e/build.sh`, then `setup.sh /data/qwen4-35b --model qwen4_35b` | 36 GB | A different model (35B, 3B active, 256 experts) with Flash-Next's architecture, on q4e, our own engine. Every expert fits on the cards: 153 tok/s writing, 300-312 on edits, 2,067 reading a 36k prompt (2,406 with the opt-in `Q4E_READ_POWER=185`), one chat at a time or four at once (220 in all). Also UD-Q3_K_XL, UD-Q5_K_XL and an abliterated UD-Q4_K_XL (`--quant`). Pictures, with the encoder on the CPU. [Details](docs/Q4E.md); on `strata-split-2`: [docs/QWEN4-35B.md](docs/QWEN4-35B.md). |
 | 🆕 [Meta **Muse Glimmer 1.5 30B** Q4_K](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF) | small: the model is in VRAM | **1M** | KL 0.0009-0.003 against llama.cpp | `bash engine-mg/build.sh`, then `engine-mg/serve/run_server.sh --model ... --drafter ... -c 262144` (up to 1048576) | 16 GB | A dense 30B (INT4 weights stored losslessly as Q4_K) on `mg`, our own engine: 88 tok/s writing with Meta's DFlash 2 drafter (52 without), 433 reading (486 with the opt-in 185 W while reading), the full 1M context on the cards. Its own server keeps the conversation and reads only what a turn adds; tool calls. No pictures yet. [Guide](engine-mg/README.md). |
 | 🆕 [ggml-org **Mistral 5 Nano 95B** MXFP4](https://huggingface.co/ggml-org/NemoChonk-Nano-95B-A7B-Preview-GGUF) (preview) | ~52 GB free | 128k / 256k / 512k | KL 0.0003-0.0022 against llama.cpp | `bash engine-m5n/build.sh`, then `engine-m5n/serve/run_server.sh --model ... -c 131072` | 53 GB, 55 with pictures | A 95.2B MoE (6.7B active, 512 experts a layer) on `m5n`, our own engine: 101 tok/s writing, 1,490 reading a 33.6k prompt in FP16, the default (990 in FP32, `M5N_PF_HALF=0`), a 459,080-token document in 6.6 min. Tool calls, pictures. [Guide](engine-m5n/README.md). |
 | 🆕 🧪 [Unsloth **DeepSeek V4 Flash** UD-Q2_K_XL](https://huggingface.co/unsloth/DeepSeek-V4-Flash-GGUF) (test build) | **128 GB** | 64k tried | KL 0.016-0.020 against llama.cpp | [its guide](engine-ds4/README.md#try-it) | 97 GB, 101 with the draft head | A 284B MoE (43 layers of 256 experts) on `ds4`, our own engine: 50 tok/s writing with the model's draft head, 974 reading 16k tokens. Tools and thinking, no pictures, one conversation at a time. |
@@ -351,33 +353,37 @@ cards, use [Strata](https://github.com/Niko1221/Strata).
 
 ## 👥 q4e: one chat or several
 
+[![Qwen4-35B-A3B on two Tesla P100, reading a 36k prompt through the server: 2,060 tok/s at 125 W a card (1,904 before), 2,406 with the opt-in 185 W while reading (2,252 before); at every length from 4k to 137k tokens 7-11 % faster](docs/q4e-1223.jpg)](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)
+
 > ⚠️ **Measured on one machine only** (two Tesla P100 16 GB). Reports are welcome.
 
 `q4e` (`engine-q4e/`) is our own engine for Qwen4-35B-A3B, written from scratch, and since 8 Dec 2026 the one `setup.sh`
 sets up for it. Strata's server runs it, so the API is the same. `setup.sh` writes two configs:
 
 - **`profile-one.json`, one chat at a time:** no extra slots; their memory goes to the read, which takes a prompt in chunks of
-  4,096 tokens instead of 2,048 and reads 6 % faster.
+  4,096 tokens instead of 2,048 and reads 8 % faster.
 - **`profile.json`, four chats at once** (a chat app and a coding agent together, a few users, a few agents): up to four write
   together on the two cards, each with its own drafts, and every answer is bit for bit the one that conversation gets alone.
 
 Through Strata's server with the 768k configs, 125 W a card, with Qwen's MTP update of 7 Dec (8 Dec 2026, the means of two
 runs; tok/s). `strata-split-2`: one chat on 7 Dec with the update, its long conversations (5 Dec) and several chats (6 Dec)
-with the MTP layer before it ([docs/Q4E.md](docs/Q4E.md#numbers-8-dec-2026-125-w-a-card)):
+with the MTP layer before it. q4e's fresh writing, 36k read and the writing after it: 23 Dec, one run
+([docs/Q4E.md](docs/Q4E.md#numbers-8-dec-2026-125-w-a-card)):
 
 | | **q4e, one chat** | **q4e, four-chat config** | `strata-split-2` |
 |---|---:|---:|---:|
-| One chat: fresh writing | **155.7** | **155.7** | 151.5 |
+| One chat: fresh writing | **153.0** | **153.0** | 151.5 |
 | One chat: code edits (Py / Md) | **300 / 312** | **300 / 312** | 272 / 281 |
-| One chat: a 36k read | **1,889** | 1,774 | 1,718 |
-| One chat: writing right after it | 129.2 | 129.3 | **133.0** |
+| One chat: a 36k read | **2,067** | 1,917 | 1,718 |
+| One chat: writing right after it | 128 | 126 | **133.0** |
 | One chat at 137k / 529k / 748k: reading | **1,822 / 1,415 / 1,198** | 1,702 / 1,261 / 1,023 | 1,632 / 1,200 / 956 |
 | One chat at 137k / 529k / 748k: writing | 116.2 / **113.8** / 104.9 | 117.6 / 113.2 / **105.3** | **123.6** / 95.4 / 82.1 |
 | 2 / 4 chats at once: fresh | | **170 / 220** | 168 / 197 (`--batch 4`) |
 | 2 / 4 chats at once: code edits | | **249 / 285** | 244 / 227 (`--batch 4`) |
 | The same answers as alone | | all | fresh none of 6, edits 4 of 6 |
 
-**Since 23 Dec** the read's products go through a faster kernel: the 36k read runs at **2,060 tok/s** at 125 W a card with three slots at 768k
+**Since 23 Dec** the read's products go through a faster kernel: at 125 W a card the 36k read runs at **2,067 tok/s** with one chat, 1,917 with
+the four-chat config (17 Dec: 1,857 and 1,761), and at **2,060** in our own profile, three slots at 768k
 (1,904 before), 2,406 with the opt-in `Q4E_READ_POWER=185` (2,252 before); 137k tokens take 67 s at 125 W ([docs/Q4E.md](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)).
 
 **Since 22 Dec** a sampled reply (temperature 0.7) writes at **141 tok/s** instead of 122, with the same tokens, and the reader takes less
@@ -751,7 +757,7 @@ the expert cache settles (q4e takes up to four at once). What has and has not be
 | [tune/README.md](tune/README.md) | `check.py` and `tune.py`: diagnose and tune your own machine |
 | [docs/POC-4X.md](docs/POC-4X.md) | ⚠️ **Four P100, opt-in** (`build.sh --4x`): a proof of concept for Flash-Next, run on three machines by their owners; we have two cards and have not run it |
 | [Branch `m40-2x`](https://github.com/Megla123/Scream-P100/blob/m40-2x/docs/M40.md) | ⚠️ **Test build** for two Tesla M40 24 GB (sm_52), measured on one machine only: IQ3_XXS, 256k, 32 GB of RAM (`build.sh --m40`) |
-| [docs/Q4E.md](docs/Q4E.md) | 🆕 **q4e**, our own engine and Qwen4-35B-A3B's default, for **one conversation at a time or four at once** (`engine-q4e/`), measured on one machine only: one chat writes 156 tok/s, edits code at 300 / 312 and reads 36k tokens at 1,857 tok/s (2,239 with the opt-in 185 W while reading); four chats share each window, each with its own drafts, the same answers as alone, 220 tok/s in all for four fresh answers, 285 for four code edits; 768k context, 64 GB of RAM |
+| [docs/Q4E.md](docs/Q4E.md) | 🆕 **q4e**, our own engine and Qwen4-35B-A3B's default, for **one conversation at a time or four at once** (`engine-q4e/`), measured on one machine only: one chat writes 153 tok/s, edits code at 300 / 312 and reads 36k tokens at 2,067 tok/s (2,406 with the opt-in 185 W while reading); four chats share each window, each with its own drafts, the same answers as alone, 220 tok/s in all for four fresh answers, 285 for four code edits; 768k context, 64 GB of RAM |
 | [docs/QWEN4-35B.md](docs/QWEN4-35B.md) | Alibaba's Qwen4-35B-A3B on `strata-split-2`, the split engine built for its sizes (`MODEL=q35`, `setup.sh --engine split`), measured on one machine only: UD-Q4_K_XL with every expert on the cards, 151.5 tok/s writing, 1,718 tok/s reading, 768k context, 64 GB of RAM |
 | [docs/INKLING2.md](docs/INKLING2.md) | Thinking Machines' Inkling 2 Mini on the same two P100, an engine of its own (`ink2`), measured on one machine only: the whole model in VRAM, exact, ~99 tok/s writing, ~1,030 tok/s reading, 256k or 512k context, pictures, a chat's next turn in under a second (`engine-inkling2/`); also on **one P100** (`ink2_1c`): 49 tok/s writing exactly (since 26 Nov), 48 lossy within 6 GB; **several chats at once** (test builds `ink2_tpb` / `ink2_pp`): 136 tok/s in all with 4 agents, 162-166 with 6 |
 | [engine-mg/README.md](engine-mg/README.md) | 🆕 Meta's **Muse Glimmer 1.5** (dense 30B) on `mg`, our own engine, measured on one machine only: 88 tok/s writing with Meta's DFlash 2 drafter (52 without), 433 tok/s reading (486 with the opt-in 185 W while reading), the full 1M context on the cards, an OpenAI-compatible server that reads only what a turn adds, tool calls |
@@ -770,7 +776,7 @@ What changed lately, in short; every entry in full, back to 13 Nov 2026, is in [
 
 | Date | What |
 |---|---|
-| 23 Dec 2026 | 🚀 **q4e** reads prompts **7-10 % faster** at the same 125 W: 36k tokens at **2,060 tok/s** through the server (1,904 before), 137k in 67 s. The kernel is the one engine-mg made out of q4e's own; the quality against the exact read is the same or better ([more](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)) |
+| 23 Dec 2026 | 🚀 **q4e** reads prompts **7-10 % faster** at the same 125 W: 36k tokens at **2,060 tok/s** through the server (1,904 before), 2,406 with the opt-in 185 W while reading (2,252), 137k in 67 s. The kernel is the one engine-mg made out of q4e's own; the quality against the exact read is the same or better ([more](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)) |
 | 23 Dec 2026 | 🐋 **DeepSeek V4 Flash** on `ds4`, an engine of its own, as a **test build**: a 284B MoE with 97 GB of weights on two P100 16 GB and 128 GB of RAM. It writes **50 tok/s** with the model's draft head and reads 16,384 tokens at **974 tok/s**, with the CPU computing a third of the experts' work ([more](#-deepseek-v4-flash-test-build)) |
 | 22 Dec 2026 | 🌀 **Mistral 5 Nano** reads a 33,577-token prompt at **1,490 tok/s** and writes code at **101** at 125 W (718 and 90 a day before). Prompts are read in FP16 with short sums, now the default: no loss we can measure, 939 of 960 hidden passwords found (FP32: 939 too). FP32 (990 tok/s) is a switch, `M5N_PF_HALF=0`. A 459,080-token document takes 6.6 min instead of 12.9 ([the tables](engine-m5n/README.md#reading-in-fp16-the-default-or-fp32-a-switch), [how](engine-m5n/README.md#how-it-works)) |
 | 22 Dec 2026 | 🔆 **Muse Glimmer 1.5** writes **88 tok/s** on average (48 before; code up to 130) with Meta's DFlash 2 drafter on the cards, word for word the replies it gives without drafts; where the model rejects most drafts, they pause. It reads 24 % faster than two days before: 3,635 tokens at **433 tok/s** at 125 W (349 before), 32,715 at 401 (325), and a 4k prompt at 486 with the opt-in 185 W. The evening's 5 % of that comes from a new f16 product; its answers differ from the build before only at rounding level. The next question after a long reasoned answer reads 0.3-1.3 s instead of the whole chat again (43 s) ([more](engine-mg/README.md)) |

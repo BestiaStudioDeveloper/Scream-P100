@@ -1069,7 +1069,7 @@ struct Engine {
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
         if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
-        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 5.f : 2.2f) / (float) std::max(1, nt);
+        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 6.f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
                      "ds4: %d layers, %d experts, vocabulary %d, context %d%s; dense %.1f s, experts %.1f GB x 2 in %.1f s; %d + %d slots a card "

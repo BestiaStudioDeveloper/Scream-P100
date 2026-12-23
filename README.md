@@ -1,7 +1,5 @@
-> **Branch `ds4-test`: TEST BUILD for DeepSeek V4 Flash on two Tesla P100 16 GB, measured on one machine only.** It adds an engine of its own,
-> `engine-ds4/`: [what it needs and how to try it](engine-ds4/README.md). Unsloth's UD-Q2_K_XL (97 GB), 128 GB of RAM: about 50 tok/s writing with the
-> model's draft head (39-40 without), 543-619 tok/s reading prompts of 3.6k to 31k tokens. Everything else is `main` as of commit `8563ea2`; for the
-> other models use the `main` branch.
+> **Branch `ds4-test`: DeepSeek V4 Flash is on [`main`](https://github.com/Megla123/Scream-P100#-deepseek-v4-flash-test-build) now**, still as a test build: use `main`, and [its guide](https://github.com/Megla123/Scream-P100/blob/main/engine-ds4/README.md).
+> This branch stays so that older links work: `engine-ds4/` is the same as on `main` on 23 Dec 2026 (50 tok/s writing with the model's draft head, 974 reading 16k tokens).
 
 <div align="center">
 

@@ -5,7 +5,8 @@
 // (tokenizer "none"), so its CPU logits are the reference: ref/ref_dump.cpp.
 //   g++ -O2 -std=c++17 make_tiny.cpp -o make_tiny && ./make_tiny OUT.gguf [layers 6] [experts 16] [vocab 4096] [seed 1]
 // "v41" for the layers: DeepSeek V4.1 Flash's shapes (5120, FF 2304, rows shared between layers, the candidate blocks, two Engram layers with a
-// small table) in 9 layers whose experts go through all the types of the IQ1_M file
+// small table) in 9 layers whose experts go through all the types of the IQ1_M file. "dspark": the drafter for that model (DS4_MTP), as
+// dspark_to_gguf.cpp writes the real one
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -91,7 +92,7 @@ struct W {
 
 int main(int argc, char** argv) {
     if (argc < 2) return std::fprintf(stderr, "make_tiny OUT.gguf [layers] [experts] [vocab] [seed]\n"), 1;
-    const bool v41 = argc > 2 && !std::strcmp(argv[2], "v41");
+    const bool ds = argc > 2 && !std::strcmp(argv[2], "dspark"), v41 = ds || (argc > 2 && !std::strcmp(argv[2], "v41"));
     const int L = v41 ? 9 : argc > 2 ? std::atoi(argv[2]) : 6, NE = argc > 3 ? std::atoi(argv[3]) : 16, V = argc > 4 ? std::atoi(argv[4]) : 4096;
     Rng R{(uint64_t) (argc > 5 ? std::atoi(argv[5]) : 1)};
     const int hash = L >= 6 ? 2 : 1, dense0 = 2;   // hash-routed layers, layers without compression
@@ -107,7 +108,24 @@ int main(int argc, char** argv) {
 
     std::vector<T> ts;
     auto add = [&](const std::string& n, int t, std::vector<int64_t> ne, double sd, double mean = 0) { ts.push_back({n, t, ne, sd, mean, 0, 0}); };
-    if (v41) {
+    if (ds) {
+        const int N = 5120, FF = 2304, QR = 1280;
+        for (int l = L; l < L + 3; ++l) {
+            const std::string b = "blk." + std::to_string(l) + ".";
+            add(b + "attn_norm.weight", F32, {N}, 0.1, 1), add(b + "attn_sinks.weight", F32, {64}, 1.0);
+            add(b + "attn_q_a.weight", BF16, {N, QR}, 1 / 72.0), add(b + "attn_q_a_norm.weight", F32, {QR}, 0.1, 1);
+            add(b + "attn_q_b.weight", BF16, {QR, 32768}, 1 / 36.0), add(b + "attn_kv.weight", BF16, {N, 512}, 1 / 72.0);
+            add(b + "attn_kv_a_norm.weight", F32, {512}, 0.5, 3);
+            add(b + "attn_output_a.weight", BF16, {4096, 8192}, 1 / 64.0), add(b + "attn_output_b.weight", BF16, {8192, N}, 1 / 90.0);
+            for (const char* p : {"attn", "ffn"})
+                add(b + "hc_" + p + "_fn.weight", F32, {4 * N, 24}, 0.01), add(b + "hc_" + p + "_base.weight", F32, {24}, 1.0), add(b + "hc_" + p + "_scale.weight", F32, {3}, 0.2, 1);
+            add(b + "ffn_norm.weight", F32, {N}, 0.1, 1), add(b + "ffn_gate_inp.weight", F32, {N, NE}, 1 / 36.0), add(b + "exp_probs_b.bias", F32, {NE}, 0.05);
+            add(b + "ffn_gate_exps.weight", IQ2_S, {N, FF, NE}, 1 / 27.0), add(b + "ffn_up_exps.weight", IQ2_S, {N, FF, NE}, 1 / 18.0), add(b + "ffn_down_exps.weight", IQ2_S, {FF, N, NE}, 1 / 64.0);
+            add(b + "ffn_gate_shexp.weight", BF16, {N, FF}, 1 / 27.0), add(b + "ffn_up_shexp.weight", BF16, {N, FF}, 1 / 18.0), add(b + "ffn_down_shexp.weight", BF16, {FF, N}, 1 / 64.0);
+        }
+        add("dspark.fc.weight", BF16, {3 * N, N}, 1 / 120.0), add("dspark.enc.output_norm.weight", F32, {N}, 0.1, 1), add("dspark.output_norm.weight", F32, {N}, 0.1, 1);
+        add("dspark.conf_proj.weight", F32, {N + 256, 1}, 0.01), add("dspark.markov_w1.weight", BF16, {256, V}, 0.3), add("dspark.markov_w2.weight", BF16, {256, V}, 0.3);
+    } else if (v41) {
         const int N = 5120, FF = 2304, QR = 1280;
         add("token_embd.weight", Q5_K, {N, V}, 1.0), add("output.weight", Q5_K, {N, V}, 0.03), add("output_norm.weight", F32, {N}, 0.1, 1);
         add("per_layer_token_embd.weight", IQ4_NL, {256, (int64_t) rows}, 1.0);
@@ -207,6 +225,8 @@ int main(int argc, char** argv) {
     auto kis = [&](const std::string& k, const std::vector<int>& v) { kv.push_back([&w, k, v] { w.s(k), w.v<uint32_t>(9), w.v<uint32_t>(4), w.v<uint64_t>(v.size()); for (int x : v) w.v<uint32_t>((uint32_t) x); }); };
     auto kus = [&](const std::string& k, const std::vector<uint64_t>& v) { kv.push_back([&w, k, v] { w.s(k), w.v<uint32_t>(9), w.v<uint32_t>(10), w.v<uint64_t>(v.size()); for (uint64_t x : v) w.v<uint64_t>(x); }); };
     const std::string a = v41 ? "deepseek41." : "deepseek4.";
+    if (ds) ks("general.architecture", "ds4-dspark"), ku("dspark.block_count", 3), ku("dspark.expert_used_count", 3), ku("dspark.target_layer", 6), ku("dspark.mask_token_id", 5);
+    else {
     ks("general.architecture", v41 ? "deepseek41" : "deepseek4");
     ks("general.name", "DeepSeek V4 Flash shapes, random");
     ku(a + "vocab_size", V), ku(a + "block_count", L), ku(a + "context_length", 1048576), ku(a + "embedding_length", v41 ? 5120 : 4096);
@@ -239,6 +259,7 @@ int main(int argc, char** argv) {
     }
     ks("tokenizer.ggml.model", "none");
     ku("tokenizer.ggml.bos_token_id", 0), ku("tokenizer.ggml.eos_token_id", 1);
+    }
 
     w.raw("GGUF", 4), w.v<uint32_t>(3), w.v<uint64_t>(ts.size()), w.v<uint64_t>(kv.size());
     for (auto& k : kv) k();

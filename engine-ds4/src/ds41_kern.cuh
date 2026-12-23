@@ -99,6 +99,14 @@ __global__ void __launch_bounds__(BN) k_guess41(const float* __restrict__ st, co
     for (int j = 0; j < PN; ++j) x[t * N + tid + BN * j] = y[j] * sc * nw[tid + BN * j];
 }
 
+// what the drafter reads of a layer's input: the mean of the four streams, for position p0 + t in row (p0 + t) & 255 of f. grid (T)
+__global__ void __launch_bounds__(BN) k_feat41(const float* __restrict__ st, float* __restrict__ f, int p0) {
+    const float* s = st + (size_t) blockIdx.x * HC * N + threadIdx.x;
+    float* o = f + (size_t) ((p0 + blockIdx.x) & 255) * N + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < PN; ++j) o[BN * j] = 0.25f * (s[BN * j] + s[N + BN * j] + s[2 * N + BN * j] + s[3 * N + BN * j]);
+}
+
 // ------------------------------------------------------------------ Engram: 24 rows of 256 values a token and layer out of a table on disk (IQ4_NL: 8 blocks of
 // an f16 step and 32 nibbles), a matrix makes four keys and a value of them, and every stream takes the value as far as it agrees with its key
 constexpr int EGR = 24, EGD = 256, EGB = 144, EGW = EGR * EGD;   // rows a token, their width, bytes a row, a token's columns

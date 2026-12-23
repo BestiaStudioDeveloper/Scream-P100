@@ -431,6 +431,8 @@ struct Card : Rows {
     int* gsel;
     // the draft head (Engine::mtp_pass)
     Q8 mep, mhp;
+    Q8 dfc[3], dkv[3], dw2;       // V4.1's drafter: the matrix of the three layers' streams, its layers' K = V, its head's second matrix
+    float *df = nullptr, *dy = nullptr, *dx = nullptr, *den = nullptr, *don = nullptr, *dw1 = nullptr;   // df: [3][256][N], the ring of what it reads
     float *men, *mhn, *mon, *mfn, *mbase, *mscale, *mst, *mrs, *mxe, *mye, *mxh, *myh, *mlg, *mham;
     cudaStream_t cp = nullptr;                 // the copies of experts beside the compute stream
     static constexpr int NFILL = 32;
@@ -528,6 +530,11 @@ struct Engine {
     GgufMin g;
     int NM = 0, NB = 0;          // the model's blocks this engine runs; those in the file (block NB: its draft head, if the files have one)
     int NL = 0;                  // layers held: NM, and the draft head's
+    int dne[4] = {}, DTK = TK, FL = 0, dmask = 0;   // V4.1's drafter (DSpark, 3 layers): the experts in front of each layer's own (a slot each) and picks a token, the first of the three layers whose inputs it reads, its token for "not known"
+    int nex(int il) const { return il < NM || !V41 ? NE : dne[il - NM + 1] - dne[il - NM]; }
+    int NR() const { return V41 ? NM : NL; }   // layers whose experts lie in RAM: V4.1's drafter has all of its own in VRAM
+    int ntk(int il) const { return il < NM || !V41 ? TK : DTK; }
+    static constexpr int OUT = 1 << 20;   // the sublayers behind the last one: the output's reading (OUT), the drafter's (OUT + 2)
     bool mtp = false;
     int lim = 0;                 // layers below this may be guessed now
     int NE = 0, V = 0, VH = 0, iters = 20, hash = 0, ctx = 0;
@@ -570,8 +577,11 @@ struct Engine {
     int last_row = 0;            // the newest token's row in the cards' lg
     Second second;
 
-    static const std::string& with_mtp(const std::string& model) {   // DS4_MTP=mtp.gguf (tools/mtp_to_gguf.cpp): the draft head's tensors. V4.1: DS4_ENGRAM=its table's file
-        if (const char* m = std::getenv(V41 ? "DS4_ENGRAM" : "DS4_MTP")) if (*m) setenv("Q4E_EXTRA_GGUF", m, 1);
+    static const std::string& with_mtp(const std::string& model) {   // DS4_MTP=mtp.gguf (tools/mtp_to_gguf.cpp; V4.1: tools/dspark_to_gguf.cpp): the draft head's tensors. V4.1: DS4_ENGRAM=its table's file
+        std::string l;
+        for (const char* k : {"DS4_MTP", "DS4_ENGRAM"})
+            if (const char* m = std::getenv(k)) if (*m && (V41 || k[4] == 'M')) l += (l.empty() ? "" : ";") + std::string(m);
+        if (!l.empty()) setenv("Q4E_EXTRA_GGUF", l.c_str(), 1);
         return model;
     }
     Engine(const Args& args) : a(args), g(with_mtp(args.model)) {
@@ -652,6 +662,11 @@ struct Engine {
         }
         std::rename(t.c_str(), heat_file.c_str());
     }
+    static double ram_cma() {   // bytes that count as free but cannot be page-locked, nor used by the kernel itself (seen: 19 GB, and the machine out of memory with 18 GB "free")
+        std::ifstream mi("/proc/meminfo");
+        for (std::string l; std::getline(mi, l);) if (l.rfind("CmaFree:", 0) == 0) return std::atof(l.c_str() + 8) * 1024;
+        return 0;
+    }
     static double ram_available() {   // bytes; 0: not known
         std::ifstream mi("/proc/meminfo");
         for (std::string l; std::getline(mi, l);) if (l.rfind("MemAvailable:", 0) == 0) return std::atof(l.c_str() + 13) * 1024;
@@ -663,13 +678,13 @@ struct Engine {
         const double t0 = now_s();
         constexpr size_t H = RamBySpeed::PG, BL = (size_t) 256 << 20;
         std::vector<float> heat = missed;
-        if (mtp) for (int e = 0; e < NE; ++e) heat[(size_t) NM * NE + e] = 1e30f;   // (few slots, every pass with a draft)
-        std::vector<int> ord((size_t) NL * NE);
+        for (int il = NM; il < NR(); ++il) for (int e = 0; e < NE; ++e) heat[(size_t) il * NE + e] = 1e30f;   // (few slots, every pass with a draft)
+        std::vector<int> ord((size_t) NR() * NE);
         for (size_t i = 0; i < ord.size(); ++i) ord[i] = (int) i;
         std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return heat[(size_t) x] > heat[(size_t) y]; });
         // both halves of an expert side by side, whole experts in blocks that are page-locked one by one
         std::vector<size_t> off[NC], cut{0};
-        for (auto& o : off) o.resize(ord.size());
+        for (auto& o : off) o.resize((size_t) NL * NE);
         size_t at = 0;
         for (int i : ord) {
             const size_t hb = cards[0].L[(size_t) (i / NE)].fmt.bytes;
@@ -685,7 +700,7 @@ struct Engine {
             const Hold hold(*this);
             if (!R.make(np, std::min((size_t) most, np * 3 / 2), std::max(2, (int) std::thread::hardware_concurrency() / 2), [&] { return quitting.load(); })) return false;
         }
-        for (Card& K : cards) for (size_t i = 0; i < ord.size(); ++i) K.hat[i / NE * NEMAX + i % NE] = R.base + off[K.c][i];
+        for (Card& K : cards) for (int i : ord) K.hat[(size_t) (i / NE) * NEMAX + i % NE] = R.base + off[K.c][(size_t) i];
         CK(cudaSetDevice(cards[0].dev));
         for (size_t b = 0; b + 1 < cut.size(); ++b) {
             const Hold hold(*this);
@@ -722,7 +737,7 @@ struct Engine {
                 h = nullptr;
             }
     }
-    std::string bn(int il, const char* n) const { return "blk." + std::to_string(il < NM ? il : NB) + "." + n; }
+    std::string bn(int il, const char* n) const { return "blk." + std::to_string(il < NM ? il : NB + il - NM) + "." + n; }
 
     // -------------------------------------------------------------- loading
     static std::vector<float> yarn_freqs(double base, bool yarn, double factor, double orig, double bf, double bs) {
@@ -757,7 +772,16 @@ struct Engine {
         if (NE > NEMAX) throw std::runtime_error("ds4: too many experts");
         const std::vector<int64_t> ratios = g.ia(k + "attention.compress_ratios");
         NM = lim = a.layers > 0 ? std::min(NB, a.layers) : NB;
-        mtp = g.find("blk." + std::to_string(NB) + ".mtp_e_proj.weight") != nullptr, NL = NM + mtp;
+        mtp = g.find(V41 ? "dspark.fc.weight" : ("blk." + std::to_string(NB) + ".mtp_e_proj.weight")) != nullptr, NL = NM + mtp;
+#ifdef DS41
+        if (mtp) {
+            NL = NM + (int) g.i("dspark.block_count"), DTK = (int) g.i("dspark.expert_used_count");
+            FL = (int) g.i("dspark.target_layer"), dmask = (int) g.i("dspark.mask_token_id");
+            for (int j = 0; j < 3 && NL == NM + 3; ++j) dne[j + 1] = dne[j] + (int) g.t(bn(NM + j, "ffn_gate_inp.weight")).ne[1];
+            if (NL != NM + 3 || nex(NM) > NE || nex(NM + 1) > NE || nex(NM + 2) > NE || DTK > TK || g.t("dspark.fc.weight").ne[0] != 3 * N) throw std::runtime_error("ds4: another kind of DSpark drafter");
+            if (FL + 3 > NM) FL = NM - 3;   // (tests with fewer layers)
+        }
+#endif
         int nd = 0;
         CK(cudaGetDeviceCount(&nd));
         if (nd < NC) a.virt = true;
@@ -832,7 +856,7 @@ struct Engine {
                 if (K.L[(size_t) il].fmt.down.end != f.down.end) throw std::runtime_error("ds4: the cards' halves differ in size");
 #endif
             }
-            hbytes += f.bytes * NE;
+            if (il < NR()) hbytes += f.bytes * nex(il);
             if (il < NM) ++sizes[f.bytes];
         }
         size_t common = 0, big = 0;
@@ -854,8 +878,8 @@ struct Engine {
         need("attention.indexer.candidate_block_size", 8), CTB = (int) g.i(k + "attention.indexer.candidate_top_k_blocks");
         need("ple.ngram_size", 4), need("ple.heads_per_ngram", EGR / 3), need("embedding_length_per_layer_input", EGD);
         eg_open(k, (int) egs.size());
-        for (int il = 0; il < NM; ++il) {
-            const int ratio = (int) ratios[(size_t) il];
+        for (int il = 0; il < NL; ++il) {
+            const int ratio = il < NM ? (int) ratios[(size_t) il] : 0;
             auto in = [&](const std::vector<int64_t>& v) { return std::find(v.begin(), v.end(), (int64_t) il) != v.end(); };
             const bool src = in(kvs), idx = in(ixs);
             if (ratio < 0 || ratio > 2 || ((src || idx) && !ratio)) throw std::runtime_error("ds4: compression ratio " + std::to_string(ratio));
@@ -926,8 +950,18 @@ struct Engine {
                 }
 #endif
                 const GTensor& gt = g.t(bn(il, "ffn_gate_inp.weight"));
+                if (V41 && gt.type == q4e::G_F32) {
+                    std::vector<uint16_t> w(gt.nbytes / 4);
+                    for (size_t i = 0; i < w.size(); ++i) {
+                        uint32_t u;
+                        std::memcpy(&u, gt.data + 4 * i, 4);
+                        w[i] = (uint16_t) ((u + 0x7fff + (u >> 16 & 1)) >> 16);
+                    }
+                    L.gate = K.up(w.data(), w.size());
+                } else {
                 if (gt.type != q4e::G_BF16) throw std::runtime_error("ds4: the router is not BF16");
                 L.gate = K.up((const uint16_t*) gt.data, gt.nbytes / 2);
+                }
                 if (!L.hash) L.bias = f32(K, bn(il, "exp_probs_b.bias"));
                 auto em = [](const MatFmt& m) { 
 #ifdef DS41
@@ -961,11 +995,19 @@ struct Engine {
             on(K);
             if (!V41) K.ofn = f32(K, "output_hc_fn.weight"), K.obase = f32(K, "output_hc_base.weight"), K.oscale = f32(K, "output_hc_scale.weight");
             K.onorm = f32(K, "output_norm.weight");
+#ifdef DS41
+            if (mtp) {
+                for (int j = 0; j < 3; ++j) K.dfc[j] = K.up(make_q8({Part{&g.t("dspark.fc.weight"), 0, N, N * j, N}})), K.dkv[j] = K.up(make_q8({full(bn(NM + j, "attn_kv.weight"))}));
+                K.dw2 = K.up(make_q8({rows("dspark.markov_w2.weight", K.c)})), K.den = f32(K, "dspark.enc.output_norm.weight"), K.don = f32(K, "dspark.output_norm.weight");
+                K.dw1 = (float*) K.dalloc((size_t) K.dw2.cols * 4);
+            }
+#else
             if (mtp) {
                 K.mep = K.up(make_q8({full(bn(NM, "mtp_e_proj.weight"))})), K.mhp = K.up(make_q8({full(bn(NM, "mtp_h_proj.weight"))}));
                 K.men = f32(K, bn(NM, "mtp_e_norm.weight")), K.mhn = f32(K, bn(NM, "mtp_h_norm.weight")), K.mon = f32(K, bn(NM, "mtp_norm.weight"));
                 K.mfn = f32(K, bn(NM, "mtp_hc_fn.weight")), K.mbase = f32(K, bn(NM, "mtp_hc_base.weight")), K.mscale = f32(K, bn(NM, "mtp_hc_scale.weight"));
             }
+#endif
             const Part po = rows("output.weight", K.c);
             if (po.t->type == q4e::G_Q4_K && po.nc % 256 == 0 && env_i("DS4_OUT4", 1)) {
                 const HQ4 h = make_q4(*po.t, po.r0, po.nr);
@@ -980,7 +1022,7 @@ struct Engine {
         for (Card& K : cards) K.hat.assign((size_t) NL * NEMAX, nullptr);
         read_heat();
         // page-locked memory cannot be swapped out: more of it than there is takes the whole machine down, so a clear no instead
-        if (const double av = ram_available(), leave = env_i("DS4_RAM_LEAVE_GB", 3) * 1e9; av > 0 && av < 2.0 * hbytes + leave) {
+        if (const double av = ram_available() - ram_cma(), leave = env_i("DS4_RAM_LEAVE_GB", 6) * 1e9; av > 0 && av < 2.0 * hbytes + leave) {
             char m[200];
             std::snprintf(m, sizeof m, "ds4: the experts need %.1f GB of page-locked RAM and %.0f GB left free, only %.1f GB are available", 2 * hbytes / 1e9, leave / 1e9, av / 1e9);
             throw std::runtime_error(m);
@@ -988,7 +1030,7 @@ struct Engine {
         if (!fast_ram()) for (Card& K : cards) {
             on(K);
             K.nblk = (NE + Card::EB - 1) / Card::EB;
-            for (int i = 0; i < NL * K.nblk; ++i) {
+            for (int i = 0; i < NR() * K.nblk; ++i) {
                 const Hold hold(*this);
                 const double t = now_s();
                 const size_t hb = K.L[(size_t) (i / K.nblk)].fmt.bytes;
@@ -1003,12 +1045,8 @@ struct Engine {
         std::fprintf(stderr, "ds4: %.1f GB page-locked in %d blocks in %.1f s, the slowest %.0f ms, %.1f GB in 2 MiB pages\n", 2 * hbytes / 1e9, (int) (cards[0].hblk.size() + cards[1].hblk.size()), now_s() - t1,
                      slow * 1e3, huge / 1e9);
         std::unique_ptr<Hold> hold(new Hold(*this));
-        par_for(NL * NE, [&](int i) {
-            if (quitting) return;
-            const int il = i / NE, e = i % NE;
-            for (Card& K : cards) {
+        auto pack = [&](Card& K, int il, int e, uint8_t* h) {
                 const Layer& L = K.L[(size_t) il];
-                uint8_t* h = K.half(il, e);
                 auto src = [&](const char* n, int& nc) {
                     const GTensor& t = g.t(bn(il, n));
                     nc = (int) t.ne[0];
@@ -1021,13 +1059,16 @@ struct Engine {
                 pack_mat(L.fmt.up, s, nc, FEC * K.c, 0, h);
                 s = src("ffn_down_exps.weight", nc);
                 pack_mat(L.fmt.down, s, nc, 0, FEC * K.c, h);
-            }
+        };
+        par_for(NR() * NE, [&](int i) {
+            if (quitting) return;
+            for (Card& K : cards) pack(K, i / NE, i % NE, K.half(i / NE, i % NE));
         });
         hold.reset();
         // the slots: what is left of the card (the same number on both)
         int n0 = a.slots, n1 = 0;
         const size_t mb = mtp ? cards[0].L[(size_t) NM].fmt.bytes : 0;   // the draft head's own slots: its experts are larger (MXFP4)
-        const int nm = mtp ? std::min(NE, std::max(2 * TW * TK, env_i("DS4_MTP_SLOTS", 64))) : 0;
+        const int nm = !mtp ? 0 : V41 ? dne[3] : std::min(NE, std::max(2 * TW * TK, env_i("DS4_MTP_SLOTS", 64)));
         if (!n0) {
             size_t room = ~(size_t) 0;
             for (Card& K : cards) {
@@ -1066,6 +1107,15 @@ struct Engine {
         cache.init(cache.pools[0], common, n0);
         if (n1) cache.init(cache.pools[1], big, n1);
         if (nm) cache.init(cache.pools[2], mb, nm);
+        if (V41 && nm) {
+            constexpr int B = 32;
+            std::vector<uint8_t> h((size_t) B * mb);
+            for (Card& K : cards) for (int a = 0; a < nm && !quitting; a += B) {
+                par_for(std::min(B, nm - a), [&](int i) { const int id = own_id(a + i); pack(K, id / NE, id % NE, h.data() + (size_t) i * mb); });
+                CK(cudaSetDevice(K.dev)), CK(cudaMemcpy(K.pool[2] + (size_t) a * mb, h.data(), (size_t) std::min(B, nm - a) * mb, cudaMemcpyHostToDevice));
+            }
+            own_slots();
+        }
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
         if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
@@ -1368,9 +1418,14 @@ struct Engine {
             hgs = (uint32_t*) mapped((size_t) NL * TW * TK * 4), hgw = (float*) mapped(TW * TK * 4);
         }
         if (mtp) {
-            K.mst = f((size_t) TW * HC * N), K.mrs = f(TW), K.mxe = f((size_t) TW * N), K.mye = f((size_t) TW * N), K.mxh = f((size_t) TW * HC * N), K.myh = f((size_t) TW * HC * N), K.mlg = f(VH);
+            if (!V41) K.mst = f((size_t) TW * HC * N), K.mrs = f(TW), K.mxe = f((size_t) TW * N), K.mye = f((size_t) TW * N), K.mxh = f((size_t) TW * HC * N), K.myh = f((size_t) TW * HC * N);
+            K.mlg = f((size_t) (V41 ? TW : 1) * VH);
             K.mham = (float*) mapped(16);
             if (K.c == 0) memb = (float*) mapped((size_t) TW * N * 4);
+#ifdef DS41
+            K.df = f((size_t) 3 * 256 * N), K.dy = f((size_t) TW * N), K.dx = f((size_t) TW * N);
+            if (K.c == 0) hw1 = (float*) mapped((size_t) K.dw2.cols * 4);
+#endif
         }
         K.in = (unsigned long long*) (((uintptr_t) K.dalloc((size_t) (XR + 1) << 16) + 0xffff) & ~(uintptr_t) 0xffff);   // each exchange's rows in a page of 64 KiB
         static_assert(TW * N / 2 * 8 <= 65536, "an exchange must fit a page");
@@ -2250,6 +2305,11 @@ struct Engine {
         gemm(K, L.sdn, K.sh + t * FEC, FEC, n, K.part + t * N, N);
         K.mark("shared expert");
     }
+    // slice i's rows of layer il's input, card c's own ones of them, among the last ones of the chunk
+    Span feat_rows(int c, int i, int il, int T) const {
+        const Span o = own(c, i, lo_in(il));
+        return {std::max(o.a, T - WIN), o.b};
+    }
     void chunk(Card& K, int T, int p0) {
         Pf& P = K.pf;
         CK(cudaSetDevice(K.dev));
@@ -2285,6 +2345,10 @@ struct Engine {
                 auto each = [&](int a, auto step) { for (int i = std::max(R.i0, a); i < R.i1; ++i) lane(K, i), step(i); };
                 each(fi, [&](int i) {
                     if (il && !plain) join_part(K, 1, i, il - 1);
+#ifdef DS41
+                    if (mtp && il >= FL && il < FL + 3)
+                        if (const Span o = feat_rows(K.c, i, il, T); o.a < o.b) k_feat41<<<o.b - o.a, BN, 0, K.s>>>(K.st + (size_t) o.a * HC * N, K.df + (size_t) (il - FL) * 256 * N, p0 + o.a);
+#endif
                     pf_front(K, il, i, T, p0);
                 });
                 if (plain) meet(K), dump(K, "attn_norm", il, K.x, (size_t) T * N);
@@ -2327,6 +2391,23 @@ struct Engine {
             dump(K, "l_last", il, K.st, (size_t) T * HC * N);
             if (a.check) same(K, il, T);
         }
+#ifdef DS41
+        if (mtp && two) {   // each card has made the rows of its own tokens
+            Card& O = cards[1 - K.c];
+            for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(P.ln[k].s));
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < (int) sl.size(); ++i) {
+                    const Span o = feat_rows(K.c, i, FL + j, T);
+                    for (int t = o.a, n; t < o.b; t += n) {
+                        const int r = (p0 + t) & 255;
+                        n = std::min(o.b - t, 256 - r);
+                        send(K, K.df + (size_t) (j * 256 + r) * N, O.df + (size_t) (j * 256 + r) * N, (size_t) n * N * 4);
+                    }
+                }
+            CK(cudaStreamSynchronize(P.px));
+            bar.wait(naps);
+        }
+#endif
         if (count(NM - 1) <= 0) {   // the text goes on
             for (int k = 0; k < 2; ++k) CK(cudaStreamSynchronize(P.ln[k].s));
             CK(cudaStreamSynchronize(P.px));
@@ -2444,8 +2525,11 @@ struct Engine {
             }
         cache.by_heat();
         toks.insert(toks.end(), ids, ids + T);
+#ifdef DS41
+        if (mtp) feats(p0, T, std::max(lo_in(FL + 2), T - WIN));
+#endif
         mrow0 = p0, mrows = T, mtp_fed = std::min(mtp_fed, p0);
-        if (drafting && mtp) mtp_known();
+        if (drafting && mtp && !V41) mtp_known();
         {   // the last rows' streams stay for the draft head
             const int n = std::min(T, TW);
             for (Card& K : cards) {
@@ -2548,9 +2632,9 @@ struct Engine {
     static constexpr int HCB = 16, HCT = 256;
 #ifdef DS41
     void hc_step(Card& K, int sub, int T, const HcIn& I) {   // sub 2 NM: the output's; -1: none reads
-        const Layer& L = K.L[(size_t) std::max(0, std::min(sub >> 1, NM - 1))];
+        const Layer& L = K.L[(size_t) std::max(0, std::min(sub >> 1, NL - 1))];
         const bool ff = sub > 0 && (sub & 1);
-        k_step41<<<T, BN, 0, K.s>>>(I, K.st, K.hw, K.rs, sub < 0 ? nullptr : sub == 2 * NM ? K.onorm : ff ? L.fnorm : L.anorm, K.x, ff ? K.xh : nullptr, K.xs, eps,
+        k_step41<<<T, BN, 0, K.s>>>(I, K.st, K.hw, K.rs, sub < 0 ? nullptr : sub == OUT ? K.onorm : sub == OUT + 2 ? K.don : ff ? L.fnorm : L.anorm, K.x, ff ? K.xh : nullptr, K.xs, eps,
                                     ff && !K.c && cpu ? hx : nullptr, tag(sub >> 1) & 0xffff);
     }
 #else
@@ -2651,8 +2735,9 @@ struct Engine {
         CK(cudaEventRecord(K.ev_g0, K.s)), CK(cudaStreamWaitEvent(K.sg, K.ev_g0, 0));
         k_hc_step<HCB, HCT><<<dim3(HCB, T), HCT, 0, K.sg>>>(HcIn{}, K.st, K.hw, K.rs, L.ffn, L.fbase, L.fscale, L.fnorm, K.gmix, K.gx, nullptr, nullptr, eps, heps, K.hcg[1], ++K.hct, nullptr, 0);
 #endif
-        k_mvb1<<<dim3((NE + 3) / 4, T), 128, 0, K.sg>>>(L.gate, N, NE, K.gx, N, K.glogit, NE, Comb{});
-        k_router2<<<T, NEMAX, 0, K.sg>>>(K.glogit, NE, L.bias, nullptr, escale, K.gsel, K.gwsel, nullptr, Host{hgs + (size_t) l * TW * TK, hgw, nullptr, tag(l)});
+        const int ne = nex(l);
+        k_mvb1<<<dim3((ne + 3) / 4, T), 128, 0, K.sg>>>(L.gate, N, ne, K.gx, N, K.glogit, ne, Comb{});
+        k_router2<<<T, NEMAX, 0, K.sg>>>(K.glogit, ne, L.bias, nullptr, escale, K.gsel, K.gwsel, nullptr, Host{hgs + (size_t) l * TW * TK, hgw, nullptr, tag(l)});
         flush(K.sg);
     }
     // the copies for layer l's guessed picks set out, on both cards: fix: known picks (T rows of TK), else the guess of guess_picks
@@ -2663,8 +2748,9 @@ struct Engine {
             int gp[TW * TK];
             if (!fix) await(hgs + (size_t) l * TW * TK, T * TK, tag(l), gp, K.sg);
             Cache::Pool& pl = cache.pools[(size_t) L.cls];
-            P.early.clear(), P.ng = T * TK;
-            for (int k = 0; k < TK; ++k)   // the likeliest of every token first
+            const int tk = ntk(l);
+            P.early.clear(), P.ng = T * tk;
+            for (int k = 0; k < tk; ++k)   // the likeliest of every token first
                 for (int t = 0; t < T; ++t) P.gs[k * T + t] = fix ? fix[t * TK + k] : gp[t * TK + k];
             for (int i = 0; i < P.ng; ++i)
                 if (const int sl = cache.slot[(size_t) l * NE + P.gs[i]]; sl >= 0) cache.touch(pl, sl);
@@ -2762,8 +2848,13 @@ struct Engine {
         k_qw<<<dim3(NHC, T), HD / 4, 0, K.s>>>(K.q, NHC, p0, L.freq, eps);
         K.mark("att: q rope");
         if (ix) joined(K);
-        const Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L)};
+        Keys Y{L.raw, A.rk, L.comp, K.list, L.ratio, listed(L)};
+#ifdef DS41
+        if (il >= NM) Y.lo = dlo, Y.end = p0 + T - 1, Y.most = WIN + T;   // (the WIN positions before the block, and the block)
+        const int nk = std::min(p0 + T - Y.lo, Y.most) + (listed(L) ? std::min(nc, ITOP) : nc);
+#else
         const int nk = std::min(p0 + T, WIN) + (listed(L) ? std::min(nc, ITOP) : nc);
+#endif
         k_att_sx<2><<<dim3(std::min(SMS, (nk + 1) / 2), T), 256, 0, K.s>>>(K.q, Y, p0, 0, K.S, K.ldS);
         K.mark("att: scores");
         if (nk <= 1024) k_att_ew<<<dim3(NHC, T), 256, 0, K.s>>>(K.S, K.ldS, Y, p0, 0, L.sink);
@@ -2785,6 +2876,7 @@ struct Engine {
         Cache::Pool& pl = cache.pools[(size_t) L.cls];
         int sel[TW * TK];
         await(hsel + (size_t) il * TW * TK, T * TK, tag(il), sel, K.s);
+        const int tk = ntk(il);
         Plan& P = plans[(size_t) il];
         P.now.clear(), P.later.clear(), P.waits.clear(), P.jobs.clear();
         if (trace) {   // DS4_TRACE=file: a line of int16 a layer and token: the layer, its picks, the guessed ones (-1: none), for tools/cache_sim.cpp
@@ -2802,11 +2894,12 @@ struct Engine {
         if (P.ng) {
             bool is[NEMAX] = {}, pk[NEMAX] = {};
             for (int i = 0; i < P.ng; ++i) is[P.gs[i]] = true;
-            for (int i = 0; i < T * TK; ++i) pk[sel[i]] = true, g_same += is[sel[i]];
+            for (int i = 0; i < T * TK; ++i) if (i % TK < tk) pk[sel[i]] = true, g_same += is[sel[i]];
             for (const auto& c : P.early) g_used += pk[c.e];
-            g_all += T * TK, P.ng = 0;
+            g_all += T * tk, P.ng = 0;
         }
         for (int i = 0; i < T * TK; ++i) {
+            if (i % TK >= tk) continue;
             const int id = il * NE + sel[i], sl = cache.slot[(size_t) id];
             if (sl >= 0) {
                 cache.touch(pl, sl), ++cache.hits;
@@ -2842,7 +2935,7 @@ struct Engine {
         };
         for (int pass = 0; pass < 2; ++pass) {   // the jobs whose halves are there first
             for (int i = 0; i < T * TK; ++i) {
-                if (on_cpu[sel[i]]) continue;
+                if (on_cpu[sel[i]] || i % TK >= tk) continue;
                 const int sl = cache.slot[(size_t) il * NE + sel[i]];
                 const bool late = copied(sel[i]) || pl.fill[(size_t) sl] >= 0;
                 if (late == (pass == 1)) P.jobs.push_back({L.cls, sl, i});
@@ -2851,7 +2944,7 @@ struct Engine {
         }
         P.njobs = (int) P.jobs.size();
         for (int i = 0; i < T * TK; ++i)
-            if (on_cpu[sel[i]]) {
+            if (on_cpu[sel[i]] && i % TK < tk) {
                 ce[nc++] = CpuExpert{{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, sel[i]), cards[1].half(il, sel[i])}, xf.data() + (size_t) (i / TK) * N, hw[i], i / TK};
                 if (!(got >> (i / TK) & 1)) got |= 1u << (i / TK), take_x(hx + (size_t) (i / TK) * N, tag(il) & 0xffff, hxs[i / TK], xf.data() + (size_t) (i / TK) * N);
             }
@@ -2989,20 +3082,22 @@ struct Engine {
         dump(K, "ffn_norm", il, K.x, (size_t) T * N);
 #ifdef DS41
         mix_ahead(K, L.ffn, L.fbase, L.fscale, T);
-        k_mvb1<<<dim3((NE + 3) / 4, T), 128, 0, K.s>>>(L.gate, N, NE, K.x, N, K.logit, NE, Comb{});
+        k_mvb1<<<dim3((nex(il) + 3) / 4, T), 128, 0, K.s>>>(L.gate, N, nex(il), K.x, N, K.logit, nex(il), Comb{});
 #else
         k_mvb1<<<dim3((NE + 3) / 4 + 1, T), 128, 0, K.s>>>(L.gate, N, NE, K.x, N, K.logit, NE, Comb{K.mix, K.rs, L.fbase, L.fscale, K.hw, heps, iters});
 #endif
         const uint8_t* fix = L.hash ? hfix + (size_t) il * std::max(TW, K.pf.TC) * TK : nullptr;
-        const Host H = K.c ? Host{} : Host{hsel + (size_t) il * TW * TK, hw, hxs, tag(il)};
+        const int ne = nex(il);
+        Host H = K.c ? Host{} : Host{hsel + (size_t) il * TW * TK, hw, hxs, tag(il)};
+        H.tk = ntk(il);
         auto both = [&](auto t) {
             constexpr int TT = decltype(t)::value;
-            k_router_gu<TT><<<TT + L.sgu.rows / (NEMAX / 16), NEMAX, (size_t) N * TT * 4, K.s>>>(K.logit, NE, L.bias, fix, escale, K.sel, K.wsel, K.xs, H, L.sgu.q, L.sgu.s, N, L.sgu.rows, K.x, K.gu);
+            k_router_gu<TT><<<TT + L.sgu.rows / (NEMAX / 16), NEMAX, (size_t) N * TT * 4, K.s>>>(K.logit, ne, L.bias, fix, escale, K.sel, K.wsel, K.xs, H, L.sgu.q, L.sgu.s, N, L.sgu.rows, K.x, K.gu);
         };
         if (T == 1) both(std::integral_constant<int, 1>());
         else if (T == 2) both(std::integral_constant<int, 2>());
         else {
-            k_router2<<<T, NEMAX, 0, K.s>>>(K.logit, NE, L.bias, fix, escale, K.sel, K.wsel, K.xs, H);
+            k_router2<<<T, NEMAX, 0, K.s>>>(K.logit, ne, L.bias, fix, escale, K.sel, K.wsel, K.xs, H);
             mvq(K, L.sgu, K.x, N, K.gu, 2 * FEC, T);
         }
         flush(K.s);
@@ -3016,6 +3111,9 @@ struct Engine {
         if (guess > 0) for (int il = 0; il < std::min(hash, NM); ++il) early(K, il, T, hfix + (size_t) il * std::max(TW, K.pf.TC) * TK);
         for (int il = 0; il < NM; ++il) {
             K.kind = kind_of(K.L[(size_t) il]);
+#ifdef DS41
+            if (mtp && il >= FL && il < FL + 3) k_feat41<<<T, BN, 0, K.s>>>(K.st, K.df + (size_t) (il - FL) * 256 * N, p0);
+#endif
             attention(K, il, T, p0);
             sum_dump(K, "attn_out", il, T);
             if (V41) joined(K);
@@ -3023,12 +3121,12 @@ struct Engine {
             feed_forward(K, il, T);
             sum_dump(K, "ffn_out", il, T);
             if (V41) joined(K);
-            join_window(K, T, true, il + 1 < NM ? (K.L[(size_t) il + 1].eg >= 0 ? -1 : 2 * il + 2) : V41 ? 2 * NM : -1);
+            join_window(K, T, true, il + 1 < NM ? (K.L[(size_t) il + 1].eg >= 0 ? -1 : 2 * il + 2) : V41 ? OUT : -1);
             dump(K, "l_last", il, K.st, (size_t) T * HC * N);
             if (a.check) same(K, il, T);
         }
 #ifdef DS41
-        read_streams(K, 2 * NM, T);
+        read_streams(K, OUT, T);
 #else
         k_mvf<256><<<dim3(HC, T), 256, 0, K.s>>>(K.ofn, HC * N, K.st, HC * N, K.mix, HC);
         k_hc_head<<<T, 1024, 0, K.s>>>(K.st, K.mix, K.rs, K.obase, K.oscale, K.onorm, K.x, eps, heps);
@@ -3059,10 +3157,13 @@ struct Engine {
         for (Card& K : cards) K.pr.print((std::string(what) + ", card " + std::to_string(K.c)).c_str(), nl);
         pr_win = pr_pick = pr_cpu = pr_end = 0, cache.hits = cache.misses = cache.cpu = cache.fills = 0;
     }
+    int own_id(int i) const { const int j = (i >= dne[1]) + (i >= dne[2]); return (NM + j) * NE + i - dne[j]; }
+    void own_slots() { for (int i = 0; V41 && mtp && i < cache.pools[2].n; ++i) cache.give(cache.pools[2], i, own_id(i)); }   // V4.1's drafter: an expert a slot, for good
     void forget_slots() {   // an empty cache (tests)
         for (Card& K : cards) CK(cudaSetDevice(K.dev)), CK(cudaStreamSynchronize(K.cp));
         for (Cache::Pool& p : cache.pools) cache.init(p, p.bytes, p.n);
         std::fill(cache.slot.begin(), cache.slot.end(), -1), std::fill(cache.heat.begin(), cache.heat.end(), 0.f), std::fill(cache.seen.begin(), cache.seen.end(), 0u);
+        own_slots();
     }
     // the join, with the sum of the two parts dumped before it
     void join_dump(Card& K, const char* n, int il, int T) {
@@ -3137,6 +3238,86 @@ struct Engine {
         if (K.prof) CK(cudaStreamSynchronize(K.s)), CK(cudaStreamSynchronize(K.cp)), K.pr.collect();
 #endif
     }
+#ifdef DS41
+    // DSpark, V4.1's drafter: three layers of the model's own kind that read the mean streams in front of layers FL .. FL + 2 as their K = V (the last
+    // 128 positions) and a block: the newest token, then "not known" in place of the tokens to draft. Every row of the block names the token after
+    // it, with a term that follows from the token drafted for the row before
+    int flo = 0, fend = 0;     // K.df holds positions [flo, fend)
+    int dlo = 0;               // the drafter's K = V: [dlo, mtp_fed)
+    int block = 1, bT = 0, bi = 0;   // the rows of a block; those of the last one, and the one its last draft came from
+    float* hw1 = nullptr;
+    void feats(int p0, int T, int lo) {   // rows [p0 + lo, p0 + T) are new
+        if (lo > 0 || p0 < flo || p0 > fend) flo = p0 + lo;
+        fend = p0 + T, flo = std::max(flo, fend - 250);
+    }
+    void ds_feed(Card& K, int T, int p0) {
+        const int r = p0 & 255;
+        for (int j = 0; j < 3; ++j) mvq(K, K.dfc[j], K.df + (size_t) (j * 256 + r) * N, N, K.dy, N, T, 0, j > 0);
+        k_rms<<<T, BN, 0, K.s>>>(K.dy, K.den, K.dx, eps);
+        for (int j = 0; j < 3; ++j) {
+            const Layer& L = K.L[(size_t) NM + j];
+            mvq(K, K.dkv[j], K.dx, N, K.ay + QR, L.aw.rows, T);
+            const AttSrc A{L.raw, nullptr, nullptr, nullptr, nullptr, Ring{0, 2 * WIN - 1}, Ring{0, 15}};
+            k_att_prep41<<<T, BN, 0, K.s>>>(K.ay, L.aw.rows, L.qn, L.kn, L.freq, 0, p0, K.qr, A, eps);
+        }
+        K.mark("draft head: input");
+    }
+    void ds_block(Card& K, int T, int p0) {
+        k_start<<<T, BN, 0, K.s>>>(memb, K.st, K.rs, eps, K.hw);
+        K.read = -1;
+        for (int il = NM; il < NL; ++il) {
+            attention(K, il, T, p0);
+            joined(K), join_window(K, T, false, 2 * il + 1);
+            feed_forward(K, il, T);
+            joined(K), join_window(K, T, true, il + 1 < NL ? 2 * il + 2 : OUT + 2);
+        }
+        read_streams(K, OUT + 2, T);
+        head_rows(K, K.x, K.mlg, T);
+    }
+    void ds_pick(Card& K, int i) {   // row i's draft: hw1 holds what follows from the token before it
+        CK(cudaMemcpyAsync(K.dw1, hw1, (size_t) K.dw2.cols * 4, cudaMemcpyHostToDevice, K.s));
+        mvq(K, K.dw2, K.dw1, K.dw2.cols, K.mlg + (size_t) i * VH, VH, 1, 0, 1);
+        k_argmax_p<<<1, 1024, 0, K.s>>>(K.mlg + (size_t) i * VH, VH, VH * K.c, K.mham);
+        K.mark("output");
+        flush(K.s);
+        CK(cudaStreamSynchronize(K.s));
+        if (K.prof) CK(cudaStreamSynchronize(K.cp)), K.pr.collect();
+    }
+    void ds_prev(int id) {
+        const GTensor& w = g.t("dspark.markov_w1.weight");
+        dequant(w.type, w.data + (size_t) id * w.row_bytes(), hw1, (int) w.ne[0]);
+    }
+    int mtp_rows(int cur, float* p) {
+        const int end = (int) toks.size(), t0 = std::max({mtp_fed, flo, end - WIN});
+        if (!mtp || !p || end == 0 || t0 > end || fend < end || end + TW >= ctx) return -1;
+        const double t = now_s();
+        if (t0 > mtp_fed || mtp_fed == 0) dlo = t0;
+        dlo = std::max(dlo, end - 250);
+        const int T = bT = std::max(1, std::min(block, TW));
+        const GTensor& te = g.t("token_embd.weight");
+        for (int i = 0; i < T; ++i) dequant(te.type, te.data + (size_t) (i ? dmask : cur) * te.row_bytes(), memb + (size_t) i * N, N);
+        ds_prev(cur), bi = 0;
+        new_tags(), lim = NL;
+        auto go = [&](Card& K) {
+            CK(cudaSetDevice(K.dev));
+            K.kind = 0, K.mark("start");
+            for (int a = t0, n; a < end; a += n) n = std::min({TW, end - a, 256 - (a & 255)}), ds_feed(K, n, a);
+            ds_block(K, T, end), ds_pick(K, 0);
+        };
+        second.both([&] { go(cards[1]); }, [&] { go(cards[0]); });
+        lim = NM, mtp_fed = end, pr_mtp += now_s() - t, ++n_mtp;
+        return mtp_result(p);
+    }
+    int mtp_more(int d, int, float* p) {   // the draft behind draft d
+        if (bi + 1 >= bT) return -1;
+        ++bi, ds_prev(d);
+        second.both([&] { CK(cudaSetDevice(cards[1].dev)), ds_pick(cards[1], bi); }, [&] { CK(cudaSetDevice(cards[0].dev)), ds_pick(cards[0], bi); });
+        return mtp_result(p);
+    }
+    void mtp_back(int n) {   // the conversation ends at n now
+        mtp_fed = std::min(mtp_fed, n), dlo = std::min(dlo, mtp_fed), mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
+    }
+#endif
     void mtp_both(const int* next, int T, int p0, int row, bool own, bool draft) {   // own: from its own streams (row of mst), else from the window's
         const double t0 = now_s();
         const GTensor& te = g.t("token_embd.weight");
@@ -3149,6 +3330,7 @@ struct Engine {
     }
     // the positions it lacks, as far as their streams are there, the newest token after them being cur; p: also its draft for the token
     // after cur, with its probability (returns -1: none)
+#ifndef DS41
     int mtp_rows(int cur, float* p) {
         const int end = (int) toks.size();
         int t0 = std::max({mtp_fed, mrow0, end - (WIN - 1)});
@@ -3164,11 +3346,14 @@ struct Engine {
         mtp_fed = end;
         return p ? mtp_result(p) : -1;
     }
+#endif
     int mtail = 0;                   // the row of mst its last pass went on with
+#ifndef DS41
     void mtp_back(int n) {   // the conversation ends at n now: the row of its last token was made with another one after it
         mtp_fed = std::min(mtp_fed, std::max(0, n - 1));
         mrows = std::max(0, std::min(mrow0 + mrows, n) - mrow0);
     }
+#endif
     int mtp_result(float* p) const {
         const float *a0 = cards[0].mham, *a1 = cards[1].mham, *w = a1[0] > a0[0] ? a1 : a0;
         int id;
@@ -3177,17 +3362,19 @@ struct Engine {
         return id;
     }
     // the draft after the draft d it gave for position pos + 1 (its rows for unread positions are written again later)
+#ifndef DS41
     int mtp_more(int d, int pos, float* p) {
         if (pos + 1 >= ctx) return -1;
         mtp_both(&d, 1, pos, mtail, true, true);
         mtail = 0;
         return mtp_result(p);
     }
+#endif
     void win(const int* ids, int T, int* next) {
         const Hold hold(*this);
         const int p0 = (int) toks.size();
         if (p0 + T > ctx) throw std::runtime_error("ds4: the context is full");
-        if (drafting && mtp_fed < p0) mtp_rows(ids[0], nullptr);   // the last window's streams go now
+        if (drafting && !V41 && mtp_fed < p0) mtp_rows(ids[0], nullptr);   // the last window's streams go now
         embed(ids, T), eg_fetch(ids, T);
         new_tags(), ++nwin, last_row = T - 1;
         if (nwin % 4096 == 0) write_heat();
@@ -3199,6 +3386,9 @@ struct Engine {
         const double t0 = now_s();
         second.both([&] { window(cards[1], T, p0); }, [&] { window(cards[0], T, p0); });
         pr_win += now_s() - t0;
+#ifdef DS41
+        feats(p0, T, 0);
+#endif
         mrow0 = p0, mrows = T, mtp_fed = std::min(mtp_fed, p0);
         for (int t = 0; t < T; ++t) {
             const float *m0 = cards[0].ham + 2 * t, *m1 = cards[1].ham + 2 * t;

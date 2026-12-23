@@ -41,23 +41,24 @@ Short prompts are bound by the experts they miss, not by arithmetic: a new subje
 llama.cpp's CPU path rounds activations to 8 bits itself, so part of this is its own. The noise of a mean -log p is 0.004 for the long text and 0.011 for the short one.
 
 ## DeepSeek V4.1 Flash
-![DeepSeek V4.1 Flash on two Tesla P100: 1,278 tok/s reading, 35 tok/s writing](../docs/ds41-1223.jpg)
+![DeepSeek V4.1 Flash on two Tesla P100: 1,278 tok/s reading, 42 tok/s writing](../docs/ds41-1223.jpg)
 
 Nearly twice the parameters of V4 Flash, and it reads long prompts faster: its experts take 1.8 bits a weight instead of 2.6, and its last layers skip
 most of a prompt. The same two cards at 175 W, the same PC, one conversation, greedy; the model and the Engram table on a SATA SSD.
 
-| Reading | a new text | | the same text again | | | Writing 200-300 tokens, no drafts | tok/s |
-|---|---:|---:|---:|---:|---|---|---:|
-| 30,855 tokens | 27.4 s | **1,125** | 26.4 s | 1,169 | | code | 34.3 |
-| 16,384 | 12.8 s | **1,278** | 12.7 s | 1,294 | | an essay | 36.0 |
-| 8,192 | 9.7 s | 847 | 7.6 s | 1,079 | | reasoning | 35.7 |
-| 3,648 | 6.3 s | 583 | 5.0 s | 725 | | after 30,855 tokens | 35.2 |
-| 2,000 | 4.9 s | 409 | 3.9 s | 518 | | | |
-| 1,000 | 4.0 s | 252 | 3.2 s | 314 | | | |
-| 300 | 2.5 s | 119 | 2.0 s | 154 | | | |
+| Reading | a new text | | the same text again | | | Writing 200-300 tokens | tok/s | with DSpark, its drafter |
+|---|---:|---:|---:|---:|---|---|---:|---:|
+| 30,855 tokens | 27.4 s | **1,125** | 26.4 s | 1,169 | | code | 34.3 | **43.5** |
+| 16,384 | 12.8 s | **1,278** | 12.7 s | 1,294 | | an essay | 36.0 | **37.3** |
+| 8,192 | 9.7 s | 847 | 7.6 s | 1,079 | | reasoning | 35.7 | **43.9** |
+| 3,648 | 6.3 s | 583 | 5.0 s | 725 | | after 30,855 tokens | 35.2 | 35.4 |
+| 2,000 | 4.9 s | 409 | 3.9 s | 518 | | | | |
+| 1,000 | 4.0 s | 252 | 3.2 s | 314 | | | | |
+| 300 | 2.5 s | 119 | 2.0 s | 154 | | | | |
 
 "A new text": no expert in VRAM and none of the Engram table's rows in the page cache. "Again": the experts of the text before are there, and the rows.
-Runs differ: 30,855 tokens took between 22.5 s (1,374 tok/s) and 27.4 s on the same day. Through the server a 19,781-token prompt was read at 992 tok/s.
+Reading and the writing without DSpark were timed with no drafter loaded; with it new texts were read within 3 % of this. Runs differ: 30,855 tokens
+took between 22.5 s (1,374 tok/s) and 27.4 s on the same day, 16,384 between 12.7 and 15.7 s. Through the server a 19,781-token prompt was read at 992 tok/s (963 with the drafter).
 
 **Right?** Against llama.cpp's CPU path (commit 00756de) on the same files:
 
@@ -75,20 +76,41 @@ Runs differ: 30,855 tokens took between 22.5 s (1,374 tok/s) and 27.4 s on the s
 - **Shared compressed rows.** Most layers read the rows and the picks of an earlier one, so a long context takes little memory. The layers behind
   the last source compute only the tokens that still count: of a chunk in the middle of a prompt, none.
 - **The CPU** takes 40 % of a long chunk's experts here (V4: 36 %).
+- **DSpark**, the model's own drafter: three more layers that read what goes into layers 37 to 39 and draft up to two tokens in one pass (~4 ms). 88 to
+  92 % of its drafts stand on code and reasoning, 70 to 74 % on the essay. Its experts are used very unevenly: 176 of the 384 make 96 % of the picks
+  over 18 prompts (`tools/dspark_keep.txt`), so only those are kept, 1 GB a card, all in VRAM. A drafter that lacks an expert now and then only guesses
+  worse: the model checks every draft before it is written.
+- **Drafts and exactness** (with `DS4_CPU_THREADS=0`): windows of one and of two tokens give the same logits to the bit, windows of three round
+  differently: KL 0.0001 to 0.0005 between them, another best token at 4 of 710 positions, where the two best were less than 0.25 apart. With two
+  drafts a window the code and the reasoning were the same as without drafts, 300 of 300 tokens, while the essay and a continued text took another turn at
+  such a near tie; with one draft the essay was the same too. `DS4_SPEC=1 DS4_LOOKUP=0` keeps to windows of two.
 - **A reply is not repeatable to the bit** while the CPU computes experts: who takes a missing one, a card or the CPU, depends on who is free first, and their
   roundings differ. Of 24 greedy tokens the test's repeats kept 14 to 24. With `DS4_CPU_THREADS=0` all repeats were identical, at a lower speed.
 
 **What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; nobody has tried 128 yet), 232 GB of
-disk, and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
+disk (244 with the drafter's files), and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
 
 ```bash
 MODEL=v41 ARCH=sm_60 bash build.sh        # the engine: ./ds41 (one program a model)
 # the tokenizer as below, but with llama.cpp from 23 Dec 2026 or later (00756de)
-hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ1_M-0000*" "*Engram*" --local-dir /data/ds41
-DS4_ENGRAM=/data/ds41/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf serve/run_server.sh --port 8080 -c 64k \
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ1_M-0000*" "*Engram*" "dspark-*-MXFP4.gguf" --local-dir /data/ds41
+
+# the drafter, 8.5 GB, becomes 3.3 GB (under 2 minutes on ten cores; L: llama.cpp, as below)
+g++ -O2 -std=c++17 -I$L/ggml/include tools/dspark_to_gguf.cpp src/gguf_min.cpp -o dspark_to_gguf -L$L/build/bin -lggml-base -lpthread -Wl,-rpath,$L/build/bin
+./dspark_to_gguf /data/ds41/dspark-DeepSeek-V4.1-Flash-1214-MXFP4.gguf /data/ds41/dspark.gguf tools/dspark_keep.txt
+
+DS4_ENGRAM=/data/ds41/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf DS4_MTP=/data/ds41/dspark.gguf serve/run_server.sh --port 8080 -c 64k \
     --model /data/ds41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf
 ```
-The server sees from the file which model it is, and speaks its template and its tool calls. Only `IQ1_M` has been run. Its drafter, DSpark, is next.
+The server sees from the file which model it is, and speaks its template and its tool calls. Only `IQ1_M` has been run.
+
+| Tried for the drafter | writing code / an essay / reasoning |
+|---|---|
+| without it | 34.3 / 36.0 / 35.7 |
+| all 384 experts in VRAM (2.2 GB a card), one draft a window | 38.3 / 35.8 / 39.4 |
+| the same, two drafts | 41.9-43.3 / 36.2-37.3 / 42.1-43.1 |
+| **the 176 most used experts in VRAM, two drafts** | **43.5 / 37.3 / 43.9** |
+| 64 slots, the experts in RAM like the model's | 38.8 / 36.7 with one draft, then the machine ran out of memory: 4.4 GB more to page-lock |
 
 ## How it works
 - **Half of everything on each card.** Every layer runs on both: 32 of the 64 heads, half of every expert's hidden units, half of the output
@@ -147,12 +169,13 @@ on one you trust.
 ## Switches
 | Variable | Default | |
 |---|---|---|
-| `DS4_MTP` / `DS4_SPEC` | none / 1 | the draft head's file; its drafts a window (server) |
+| `DS4_MTP` / `DS4_SPEC` | none / 1, V4.1: 2 | the draft head's or the drafter's file; its drafts a window (server) |
+| `DS4_ENGRAM` / `DS4_ENGRAM_READERS` | none / 96 | V4.1: the Engram table's file; threads that read it for a chunk |
 | `DS4_LOOKUP` | 3 | drafts from the conversation itself (server; 0: none) |
 | `DS4_CHUNK` / `DS4_CHUNK_MIN` | 16384 / 32 | a prompt's chunks; shorter reads go in windows of 4 |
 | `DS4_HEAT` / `DS4_HEAT_KEEP` | `~/.cache/ds4/heat.bin` (server) / 0 | how often each expert was missed; 1: only read |
 | `DS4_RAM_PROBE` / `DS4_RAM_KEEP_GB` | 1 / 10 | the experts in RAM by its speed; what the probing leaves free |
-| `DS4_RAM_LEAVE_GB` | 3 | the engine does not start when less than this would stay free beside its experts |
+| `DS4_RAM_LEAVE_GB` | 6 | the engine does not start when less than this would stay free beside its experts |
 | `DS4_CPU_THREADS` / `DS4_CPU_MS` | cores - 1 / 2.2 / threads | the CPU's experts (0: none); ms each, for the split |
 | `DS4_CPU_BITS` | 16 | 8: 0 to 6 % faster writing, a CPU expert's error 1.7 % instead of 0.01 % |
 | `DS4_PF_SHARE` / `DS4_PF_THREADS` | 0.36 / the cores | the CPU's part of a long chunk's experts (0: none), and its threads; a slower CPU wants less |
@@ -216,12 +239,12 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 
 ## Not there yet
 - One conversation at a time. Another chat in between throws the first one's state out, and it is read again.
-- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run. No other cards than the P100 on the real models. V4.1 writes without drafts of its own.
+- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run. No other cards than the P100 on the real models.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests
 - `ref/ref_dump.cpp` (llama.cpp's logits) and `tools/cmp.cpp`: the table above. `tools/make_tiny.cpp`: a small synthetic model with every tensor type.
 - `serve/test_engine.py`: replies, going on, going back, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
 - `serve/test_http.py`: the server on the real model: arithmetic, a reply in another language, code that runs, a second turn, thinking, a tool call and its result,
-  streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash.
+  streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash and its drafter.
 - `bench/mb_*.cu`, `bench/cpu_*.cpp`: the parts one by one, each with its build line or `-Isrc`.

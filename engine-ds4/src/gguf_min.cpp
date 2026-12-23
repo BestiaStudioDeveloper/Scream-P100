@@ -110,7 +110,14 @@ GgufMin::GgufMin(const std::string& first) {
         }
     }
     // Q4E_EXTRA_GGUF: one more file, for the tensors the model lacks (ggml-org ships the MTP layer as mtp-Qwen4-35B-A3B-*.gguf)
-    if (const char* x = std::getenv("Q4E_EXTRA_GGUF")) load(x, false, true);
+    // (several: a ';' between them)
+    if (const char* x = std::getenv("Q4E_EXTRA_GGUF")) {
+        const std::string l = x;
+        for (size_t a = 0, b; a < l.size(); a = b + 1) {
+            b = std::min(l.find(';', a), l.size());
+            if (b > a) load(l.substr(a, b - a), false, true);
+        }
+    }
 }
 
 GgufMin::~GgufMin() {
@@ -170,7 +177,7 @@ void GgufMin::load(const std::string& path, bool meta, bool extra) {
             if (meta) floats_[key] = v;
         } else {
             const uint64_t v = read_uint(r, t);
-            if (meta) ints_[key] = (int64_t) v;
+            if (meta || key.rfind("dspark.", 0) == 0) ints_[key] = (int64_t) v;
             if (key == "general.alignment") alignment = v;
         }
     }

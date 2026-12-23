@@ -87,6 +87,7 @@ struct Serve : q4e::ServeEngine {
                 if (snaps[(size_t) i].pos - p <= BACK && (!snaps[(size_t) i].lack || total - to(i) >= snaps[(size_t) i].lack + BACK) && (b < 0 || to(i) > to(b) || (to(i) == to(b) && snaps[(size_t) i].pos < snaps[(size_t) b].pos))) b = i;
             kept = b < 0 ? 0 : to(b);
             E.lack = b < 0 ? 0 : snaps[(size_t) b].lack;
+            if (V41) E.mtp_fed = 0;   // (the drafter's rings too are the copy's: it reads its last 127 positions again)
             if (b >= 0)
                 for (Card& K : E.cards) {
                     const uint8_t* h = snaps[(size_t) b].h;

@@ -1097,7 +1097,14 @@ struct Keys {
     const __half* comp;
     const int* list;   // [t][ITOP], used by tokens with more than ITOP blocks when lid
     int ratio, lid;
+#ifdef DS41
+    int lo = 0, end = -1, most = WIN;   // the drafter: its first row that holds something; its last one, which every token of a block sees; the rows a token sees
+    __device__ __forceinline__ int last(int p) const { return end >= 0 ? end : p; }
+    __device__ __forceinline__ int nraw(int p) const { return min(last(p) + 1 - lo, most); }
+#else
+    __device__ __forceinline__ int last(int p) const { return p; }
     __device__ __forceinline__ int nraw(int p) const { return min(p + 1, WIN); }
+#endif
     __device__ __forceinline__ int ncomp(int p) const {
         if (!ratio) return 0;
         const int n = (p + 1) / ratio;
@@ -1105,7 +1112,7 @@ struct Keys {
     }
     __device__ __forceinline__ const __half* row(int p, int t, int i) const {   // key i of token t (at position p)
         const int nr = nraw(p);
-        if (i < nr) return raw + rk(p - nr + 1 + i) * HD;
+        if (i < nr) return raw + rk(last(p) - nr + 1 + i) * HD;
         i -= nr;
         if (lid && (p + 1) / ratio > ITOP) i = list[(size_t) t * ITOP + i];
         return comp + (size_t) i * HD;
@@ -1562,6 +1569,7 @@ struct Host {
     float* w = nullptr;
     float* xs = nullptr;
     uint32_t tag = 0;
+    int tk = TK;   // picks a token (the drafter's layers: 3; the others behind them weigh nothing)
 };
 __device__ __forceinline__ void router2_body(int t, const float* __restrict__ logit, int ne, const float* __restrict__ bias,
                                              const uint8_t* __restrict__ fix, float scale, int* __restrict__ sel, float* __restrict__ wsel,
@@ -1627,7 +1635,7 @@ __device__ __forceinline__ void router2_body(int t, const float* __restrict__ lo
         if (w) return;
         if (tid < TK) mine_pick = fix[(size_t) t * TK + tid];
     }
-    const float s = tid < TK ? score(mine_pick) : 0.f;
+    const float s = tid < (V41 ? H.tk : TK) ? score(mine_pick) : 0.f;
     const float sum = wsum(s);
     if (tid < TK) {
         const size_t o = (size_t) t * TK + tid;

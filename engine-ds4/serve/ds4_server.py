@@ -11,7 +11,7 @@ llama-server client asks: /health (503 while the engine loads), /props, /slots, 
 - The reply: what comes before </think> streams as reasoning_content, the rest as content, a <DSML tool_calls> block (V4.1: <DSML calls>) as tool calls.
 - Effort: reasoning_effort or chat_template_kwargs (reasoning_effort, enable_thinking, thinking): none / off -> no thinking, low .. high
   -> thinking, xhigh / max -> the template's maximum; none given: DS4_EFFORT (high).
-- Drafts: DS4_MTP=mtp.gguf (the model's draft head) with DS4_SPEC=1 draft a window, DS4_LOOKUP=3 for drafts from the conversation itself; the
+- Drafts: DS4_MTP=mtp.gguf (the model's draft head) with DS4_SPEC=1 draft a window (V4.1: 2), DS4_LOOKUP=3 for drafts from the conversation itself; the
   engine checks them in windows of up to 4 tokens (the reply is the same without them, only slower); 0: none.
 - Sampling: the request's temperature, top_p, top_k, min_p, penalties and seed; none given: DS4_TEMP (0.6) and DS4_TOP_P (0.95).
 - One generation at a time; the others wait (SSE comments while they do). A client that leaves stops its generation.
@@ -62,7 +62,6 @@ EFFORT = {"none": "", "off": "", "false": "", "minimal": "low", "low": "low", "m
 EFFORT_DEFAULT = os.environ.get("DS4_EFFORT", "high")
 TEMP_DEFAULT = float(os.environ.get("DS4_TEMP", "0.6"))
 LOOKUP = int(os.environ.get("DS4_LOOKUP", "3"))   # drafts a window from the conversation itself (0: none; 3: a window of 4)
-SPEC = int(os.environ.get("DS4_SPEC", "1"))       # drafts a window from the draft head, if DS4_MTP names its file (0: none)
 TOP_P_DEFAULT = float(os.environ.get("DS4_TOP_P", "0.95"))
 KEEPALIVE_SECONDS = 15
 QUEUE_SECONDS = 3600
@@ -107,6 +106,7 @@ TYPES = _kv.get("tokenizer.ggml.token_type") or [1] * len(TOKS)
 TEMPLATE = _kv["tokenizer.chat_template"]
 EOS = _kv.get("tokenizer.ggml.eos_token_id", 1)
 V41 = "\uff5c calls>" in TEMPLATE     # V4.1 writes its tool calls with other markers than V4
+SPEC = int(os.environ.get("DS4_SPEC") or (2 if V41 else 1))       # drafts a window from the draft head, if DS4_MTP names its file (0: none)
 A.alias = A.alias or ("deepseek-v4.1-flash" if V41 else "deepseek-v4-flash")
 BOS_TEXT = TOKS[_kv.get("tokenizer.ggml.bos_token_id", 0)]
 del _kv

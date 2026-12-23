@@ -378,7 +378,7 @@ with the MTP layer before it ([docs/Q4E.md](docs/Q4E.md#numbers-8-dec-2026-125-w
 | The same answers as alone | | all | fresh none of 6, edits 4 of 6 |
 
 **Since 23 Dec** the read's products go through a faster kernel: the 36k read runs at **2,060 tok/s** at 125 W a card with three slots at 768k
-(1,904 before), 137k tokens take 67 s ([docs/Q4E.md](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)).
+(1,904 before), 2,406 with the opt-in `Q4E_READ_POWER=185` (2,252 before); 137k tokens take 67 s at 125 W ([docs/Q4E.md](docs/Q4E.md#a-faster-product-for-reading-23-dec-2026)).
 
 **Since 22 Dec** a sampled reply (temperature 0.7) writes at **141 tok/s** instead of 122, with the same tokens, and the reader takes less
 memory: with `Q4E_PF_CHUNK=4096` beside three slots the 36k read went from 1,787 to **1,884 tok/s** at 125 W

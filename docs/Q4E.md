@@ -644,6 +644,16 @@ products with fewer instructions around them:
 | 36,406 tokens, through the server, three slots at 768k | 1,904 | **2,060** |
 | 102,686 tokens, the same | 1,871 | **2,011** |
 
+With the opt-in `Q4E_READ_POWER=185` (185 W a card while a prompt of 8,192+ tokens is read, 125 W otherwise), the same bits:
+
+| Prompt | Before | **Now** |
+|---|---:|---:|
+| 36,406 tokens, through the server, three slots at 768k | 2,252 tok/s | **2,406** |
+| 137,446 tokens | 2,204 | **2,365** |
+
+The switch itself had a gap, now closed: a long read that began in the ~0.3 s in which the limit was going back (2.0-2.3 s after
+the last long read) ran at the base limit to its end, and an engine told to stop in that moment did not end.
+
 The sums' last bits change, the quality does not. Against the exact read in windows (`Q4E_PF=0`), 64 pieces of 700 tokens: KL
 median 0.0013 (before 0.0030), mean 0.0066 (0.0076), the same most likely token in 62 of 64 (63). All 120 codes hidden in two
 documents of 103k and 112k tokens came back, as before. Chunks of 2048 and 4096 give the same bits at 13 lengths from 33 to

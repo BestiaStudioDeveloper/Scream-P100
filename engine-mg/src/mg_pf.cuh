@@ -5,6 +5,11 @@
 // in f16 for 64 columns (32 products a half), then folds them into f32. Tokens come as f16. The answers are close to the one-token
 // path's (f32 throughout), not identical: q4e's and engine-m5n's prompt paths are judged the same way (KL against one token at a time).
 #pragma once
+#include <cublas_v2.h>
+
+#include <algorithm>
+#include <stdexcept>
+
 #include "mg_kern.cuh"
 
 namespace mg {
@@ -98,7 +103,8 @@ __device__ __forceinline__ void fold(half2 (&a)[TL][RL], float (&s)[TL][RL]) {
 
 // Y[t][r] = W[r] . X[t] for the Q4_K rows 0..M-1 of W (nb superblocks a row), X: T rows of K f16 (ldx apart), Y: f32 rows ldy apart.
 // Blocks (row tiles, token tiles)
-struct DenseK {
+template <bool IL = false>
+struct DenseKT {   // IL (21 Dec): the rows interleaved in groups of 32 (mg_lr.cuh, IL32)
     const uint8_t* W;
     int M, K, nb;
     const __half* X;
@@ -116,7 +122,14 @@ struct DenseK {
         return c.nt > 0;
     }
     __device__ void wload(const Tile& c, int lr, int h, int k0, Raw& r) const {
-        q4k_load(W + (size_t) min(c.r0 + lr, M - 1) * nb * QB, k0, h, r);
+        const int row = min(c.r0 + lr, M - 1);
+        if (IL) {
+            const uint4* p = (const uint4*) W + (((size_t) (row >> 5) * nb + (k0 >> 8)) * 9) * 32 + (row & 31);
+            r.c = __ldg(p);
+            r.a = __ldg(p + 32 * (1 + 2 * ((k0 >> 6) & 3) + h));
+        } else {
+            q4k_load(W + (size_t) row * nb * QB, k0, h, r);
+        }
     }
     __device__ void wdec(const Tile&, const Raw& r, int k0, int, uint4* o) const { q4k_dec(r, k0, o); }
     __device__ const uint4* xrow(const Tile& c, int tl) const { return tl < c.nt ? (const uint4*) (X + (size_t) (c.t0 + tl) * ldx) : nullptr; }
@@ -137,6 +150,8 @@ struct DenseK {
         }
     }
 };
+using DenseK = DenseKT<false>;
+inline bool g_il = !(std::getenv("MG_LR") && std::atoi(std::getenv("MG_LR")) == 0);   // MG_LR=0: ggml's row order, k_mv16 for one token
 
 // The tiled product (q4e's k_gemm with Q4E_PF_ROT = Q4E_PF_EARLY = 1). NT threads: RG row groups of RL rows (BM = RG RL weight rows)
 // x NT / RG token groups of TL tokens (BT tokens). A k-step: the block decodes BM x 64 weights and stages BT x 64 f16 activations;
@@ -212,13 +227,135 @@ __global__ void __launch_bounds__(NT) k_gemm(const P p) {
 }
 
 inline int cdiv(int a, int b) { return (a + b - 1) / b; }
+
+}  // namespace mg
+#include "mg_pf3.cuh"
+namespace mg {
+
+// MG_PF_HALF (21 Dec, lossy, off by default): reading's products with f16 sums for the whole row, as engine-m5n's M5N_PF_HALF
+// (cuBLAS Hgemm; m5n's path was f32 before it, +13-18 % reading). Our k_gemm is f16 already (HFMA2, f16 sums of 64 columns, then
+// f32), so here only the f32 folds go:
+//   1: k_gemm folds once at the end of the row (f16 sums of K / 2 products a half): +5.5 % reading at 3.6k, +4.5 % at 33k, but
+//      the product's relative error grows 8 times (1.1e-3 -> 8.4e-3) and the KL of a 3.6k prompt goes from 0.00128 to 0.00164;
+//   2: cuBLAS Hgemm on the Q4_K weights decoded to f16 (the very f16 weights k_gemm uses: q4k_dec) for gate|up and down (the
+//      large ones: gemmbench 20 Dec, cuBLAS 11.0 / 11.55 TFLOPS vs k_gemm 10.3 / 10.4 at 125 W; qkvg 7.7 vs 10.8), f16 out -> f32;
+//   3: cuBLAS for every matrix.
+//      both cuBLAS modes were slower in the engine: -0.5 / -3 % at 3.6k, -3 % at 33k.
+// Acts on the plain rows only (MG_LR=0); with the interleaved rows (the default) reading always folds every 64 columns.
+// A matrix is decoded once (the XSPLIT parts reuse it). Non-finite f16 outputs are counted (pf_half_report).
+inline int g_pf_half = std::getenv("MG_PF_HALF") ? std::atoi(std::getenv("MG_PF_HALF")) : 0;
+
+__global__ void k_q4k_f16(const uint8_t* __restrict__ W, int M, int nb, __half* __restrict__ Wh) {
+    const int K = nb * QK, ks = K / KS;
+    const size_t u = (size_t) blockIdx.x * blockDim.x + threadIdx.x;   // a unit: row, k-step, half (h)
+    if (u >= (size_t) M * ks * 2) return;
+    const int h = (int) (u & 1);
+    const size_t rk = u >> 1;
+    const int row = (int) (rk / ks), k0 = (int) (rk % ks) * KS;
+    Raw r;
+    q4k_load(W + (size_t) row * nb * QB, k0, h, r);
+    uint4 o[4];
+    q4k_dec(r, k0, o);
+    uint4* d = (uint4*) (Wh + (size_t) row * K + k0);
+    d[2 * h] = o[0];
+    d[2 * h + 1] = o[1];
+    d[4 + 2 * h] = o[2];
+    d[5 + 2 * h] = o[3];
+}
+// Yh: T x M f16 (cuBLAS column-major M x T) -> Y rows ldy apart (f32); bad counts non-finite outputs
+__global__ void k_h2f(const __half2* __restrict__ Yh, int M2, int T, float* __restrict__ Y, int ldy, unsigned* bad) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) M2 * T) return;
+    const int t = (int) (i / M2), r = (int) (i % M2) * 2;
+    const float2 v = __half22float2(Yh[i]);
+    if (!isfinite(v.x) || !isfinite(v.y)) atomicAdd(bad, 1u);
+    *(float2*) (Y + (size_t) t * ldy + r) = v;
+}
+struct HalfCtx {
+    cublasHandle_t cb = nullptr;
+    __half *wh = nullptr, *yh = nullptr;
+    size_t yhn = 0;
+    const uint8_t* last = nullptr;   // the matrix now in wh
+    unsigned* bad = nullptr;
+    long long calls = 0, decodes = 0;
+};
+inline HalfCtx g_hc[NC];
+inline void gemm_half(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
+    int dev = 0;
+    CK(cudaGetDevice(&dev));
+    HalfCtx& H = g_hc[dev];
+    const int K = nb * QK;
+    if (!H.cb) {
+        if (cublasCreate(&H.cb) != CUBLAS_STATUS_SUCCESS) throw std::runtime_error("mg: cublasCreate failed");
+        CK(cudaMalloc((void**) &H.wh, (size_t) 2 * FFC * N * sizeof(__half)));   // the largest matrix a card: gate|up
+        CK(cudaMalloc((void**) &H.bad, sizeof(unsigned)));
+        CK(cudaMemset(H.bad, 0, sizeof(unsigned)));
+    }
+    if ((size_t) M * K > (size_t) 2 * FFC * N || (M & 1)) throw std::runtime_error("mg: MG_PF_HALF matrix shape");
+    if ((size_t) M * T > H.yhn) {
+        CK(cudaStreamSynchronize(st));
+        if (H.yh) CK(cudaFree(H.yh));
+        H.yhn = (size_t) M * std::max(T, 1024);
+        CK(cudaMalloc((void**) &H.yh, H.yhn * sizeof(__half)));
+    }
+    if (H.last != W) {
+        const size_t units = (size_t) M * (K / KS) * 2;
+        k_q4k_f16<<<(unsigned) ((units + 255) / 256), 256, 0, st>>>(W, M, nb, H.wh);
+        H.last = W;
+        ++H.decodes;
+    }
+    ++H.calls;
+    const __half one = __float2half(1.f), zero = __float2half(0.f);
+    cublasSetStream(H.cb, st);
+    if (cublasHgemm(H.cb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &one, H.wh, K, X, K, &zero, H.yh, M) != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error("mg: cublasHgemm failed");
+    const size_t n2 = (size_t) (M / 2) * T;
+    k_h2f<<<(unsigned) ((n2 + 255) / 256), 256, 0, st>>>((const __half2*) H.yh, M / 2, T, Y, ldy, H.bad);
+}
+// after a run: how often the half path ran and how many f16 outputs were not finite (inf / NaN), a card each
+inline void pf_half_report() {
+    if (g_pf_half < 2) {
+        if (g_pf_half == 1) std::fprintf(stderr, "mg: MG_PF_HALF=1 (k_gemm, one fold a row)\n");
+        return;
+    }
+    for (int c = 0; c < NC; ++c) {
+        if (!g_hc[c].cb) continue;
+        unsigned bad = 0;
+        CK(cudaSetDevice(c));
+        CK(cudaMemcpy(&bad, g_hc[c].bad, sizeof(unsigned), cudaMemcpyDeviceToHost));
+        std::fprintf(stderr, "mg: MG_PF_HALF=%d card %d: %lld products, %lld decodes, %u non-finite f16 outputs\n", g_pf_half, c,
+                     g_hc[c].calls, g_hc[c].decodes, bad);
+    }
+}
 // Y = W . X for a chunk; the tile shapes are q4e's dense ones (MG_GEMM 0..3) and two larger ones (4: 256 threads, 128 rows x
 // 128 tokens a block, 8 x 8 a lane: the default since 20 Dec, +4 %; 5: 128 x 64, 4 x 8 a lane). Every output is the same sum in the
 // same order whatever the tile: the same bits
 inline int g_gemm = std::getenv("MG_GEMM") ? std::atoi(std::getenv("MG_GEMM")) : 4;   // 20 Dec: 4 (128 x 128) +4 %, the same bits
 inline int g_fold = std::getenv("MG_FOLD") ? std::atoi(std::getenv("MG_FOLD")) : 1;   // tile 2: k-steps a fold; tile 4: 1 plain, 2 / 4 plain every 2 / 4 k-steps, 3 pairs, 5 pairs every 2
 inline void gemm_q4k(const uint8_t* W, int M, int nb, const __half* X, int T, float* Y, int ldy, cudaStream_t st) {
+    if (!g_il && g_pf_half >= 2 && (g_pf_half == 3 || (size_t) M * nb * QK >= (size_t) 50000000)) {   // 2: gate|up (133 M), down (66 M)
+        gemm_half(W, M, nb, X, T, Y, ldy, st);
+        return;
+    }
+    if (g_il && gemm3(W, M, nb, X, T, Y, ldy, st)) return;
+    if (g_il) {
+        // tiles of 128 tokens; a rest of up to 64 in tiles of its size (22 Dec: a tile costs the same however many of its tokens are real,
+        // so 175 tokens cost 256). The same bits in every tile
+        static const bool rests = !(std::getenv("MG_REST") && std::atoi(std::getenv("MG_REST")) == 0);
+        const int K = nb * QK, rest = T % 128, big = rests && rest > 0 && rest <= 64 ? T - rest : T;
+        if (big > 0) k_gemm<DenseKT<true>, 256, 16, 8, 8><<<dim3(cdiv(M, 128), cdiv(big, 128)), 256, 0, st>>>(DenseKT<true>{W, M, K, nb, X, K, big, Y, ldy});
+        if (big < T) {
+            const DenseKT<true> p{W, M, K, nb, X + (size_t) big * K, K, T - big, Y + (size_t) big * ldy, ldy};
+            if (T - big > 32) k_gemm<DenseKT<true>, 256, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 256, 0, st>>>(p);
+            else k_gemm<DenseKT<true>, 128, 16, 8, 4><<<dim3(cdiv(M, 128), 1), 128, 0, st>>>(p);
+        }
+        return;
+    }
     const DenseK p{W, M, nb * QK, nb, X, nb * QK, T, Y, ldy};
+    if (g_pf_half == 1) {   // one fold at the end of the row (K / 64 <= 156 k-steps)
+        k_gemm<DenseK, 256, 16, 8, 8, 4096><<<dim3(cdiv(M, 128), cdiv(T, 128)), 256, 0, st>>>(p);
+        return;
+    }
     switch (g_gemm) {
         case 0: k_gemm<DenseK, 128, 16, 8, 4><<<dim3(cdiv(M, 128), cdiv(T, 32)), 128, 0, st>>>(p); break;
         case 1: k_gemm<DenseK, 128, 16, 8, 8><<<dim3(cdiv(M, 128), cdiv(T, 64)), 128, 0, st>>>(p); break;

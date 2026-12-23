@@ -3,7 +3,9 @@
 [← back to the README](../README.md) · Everything about the port in one place: numbers, each model, install by hand, switches, other machines, limits.
 
 This guide is about `strata-split-2`. The engines we wrote from scratch have guides of their own: **q4e**, Qwen4-35B-A3B's
-default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md).
+default engine (one chat at a time or four at once), [Q4E.md](Q4E.md); `ink2` for Inkling 2 Mini, [INKLING2.md](INKLING2.md);
+`mg` for Muse Glimmer 1.5, [engine-mg/README.md](../engine-mg/README.md); `m5n` for Mistral 5 Nano,
+[engine-m5n/README.md](../engine-m5n/README.md).
 
 ## Qwen3.8-Flash-Next on two Tesla P100
 
@@ -118,8 +120,9 @@ picks the host compiler to match (12.0–12.3 g++-12, 12.4–12.7 g++-13, 12.8+ 
 - **`--lookup 3` and `FNX_READ_WINDOWS=32`** (P100: 15 and 144). As on the M40, whose cards have the same f16 arithmetic,
   a verify window over four rows costs more per token than it pays: the f32 row kernels' fast form is the five-lanes-a-row
   gate|up for up to 4 rows, and `--lookup 3` keeps lookup windows at four rows. Edits with 15: 39.5 / 38.8 tok/s; with 3:
-  58.9 / 60.9. `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the prompt path, whose f32 GEMMs are several times
-  faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
+  58.9 / 60.9. (On two P40s with Qwen4-35B-A3B it is the other way round: 15 and 144 wrote 95.6 tok/s against 93.0,
+  [#62](https://github.com/Megla123/Scream-P100/issues/62).) `FNX_READ_WINDOWS=32` sends prompts over 32 rows through the
+  prompt path, whose f32 GEMMs are several times faster per token than the row kernels. `setup.sh --p5000` writes both; the other builds keep the P100's values.
 
 **mdh-technics's numbers** (measured by mdh-technics on two Quadro P5000 16 GB, 96 GB of RAM; this folder's sources, one
 freshly loaded engine, `bench/bench.py` through Strata v0.2.9's server at `FNX_ROUTE_PRIOR=0`; the P100 columns are
@@ -1800,8 +1803,26 @@ none of them was measured on another machine.
 
   Reading stayed flat with the conversation's size (1,706-1,841 tok/s up to 72k characters). The slower writing may be
   the four-chat profile or the guest's copies through the host's IOMMU; it was not measured apart.
-- **Three or four cards in one engine:** Strata's code has them; this port runs on two (an unverified four-card build is
-  on branch `poc-4x-p100`).
+- **An X99 board, one Xeon E5-2690 v4, no P2P** (measured on a user's machine, #77, 21 Dec): 128 GB DDR4, two P100-PCIE-16GB on
+  x16 each at 175 W, driver 575, CUDA 12.8. `bench.py`, against our reference runs at 125 W (q4e) and 185 W (IQ3_S):
+
+  | | q4e, UD-Q4_K_XL | ours | Flash-Next IQ3_S | ours |
+  |---|---:|---:|---:|---:|
+  | fresh (12 prompts) | 155.4 tok/s | 152.7 | 66.7 | 66.5 |
+  | edits (py / md) | 320.4 / 339.5 | 291.2 / 303.0 | 110.0 / 115.2 | 110.7 / 115.8 |
+  | the long read (38.8k tokens) | 2,039 | 1,731 | 1,018.5 | 1,012 |
+  | writing after it | 127.6 | 127.3 | 64.3 | 61.5 |
+
+  Inkling 2 Mini wrote 77-99 tok/s and read 680-920, Muse Glimmer 1.5 45-48 and 330-410, Mistral 5 Nano 58-61 and 200-300 (our
+  70-72 and ~670 that day): without P2P, Nano's reading loses most.
+- **An AM4 desktop board (X370, Ryzen 5 2600), both cards on x8** (measured on a user's machine, #86, 22-23 Dec): 64 GB DDR4, two
+  P100-PCIE-16GB at 140 W, driver 580. q4e `6b94698` in the one-chat profile, `bench.py`: 150.1 tok/s fresh, edits 303 / 319, the
+  38.8k-token read at 1,877, writing after it 134.6. The new read of 23 Dec is worth 4-5 % there (7-10 % on our x16 links).
+  Muse Glimmer 1.5 with its drafter: 70 tok/s on a story and 106 on code (53 without drafts), reading 3k / 12k / 25k tokens at
+  435 / 430 / 413. A 220k-token read ran at 187 tok/s with one card at 79 °C, probably slowed down by heat: watch both cards'
+  temperature on long prompts.
+- **Three or four cards in one engine:** Strata's code has them; this port runs on two. A four-card
+  build is an opt-in proof of concept (`build.sh --4x`, [POC-4X.md](POC-4X.md)).
 - **An older processor** (no AVX2, e.g. Sandy Bridge or Ivy Bridge Xeons): the engine and Strata's server need none, but
   Strata's picture encoder is built for an AVX2 baseline by default; on Sandy Bridge-EP NVIDIA's driver also runs the
   cards at PCIe Gen2 unless told otherwise. `tune/check.py` checks both (next section).

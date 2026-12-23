@@ -119,5 +119,33 @@ int main(int argc, char** argv) {
     const double pairs = (double) T * p0 + (double) T * (T + 1) / 2;
     printf("chunk of %d at %d: score T2 %.1f ms (%.2f Gpair/s), T3 %.1f ms (%.2f Gpair/s), topk_list %.1f ms, T2 %.1f ms\n", T, p0, t2,
            pairs / t2 / 1e6, t3, pairs / t3 / 1e6, tk, tk2);
+    {   // 21 Dec (night): k_idx_score_H (half2) against T3: the time, the scores' difference, how many of the top-ITOP lists' positions move
+        cudaEvent_t e0, e1;
+        CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+        const int t0 = 0, nq = std::min(NQ, T), nmax = p0 + t0 + nq;
+        const dim3 g((nmax + IK3 - 1) / IK3, (nq + IQ3 - 1) / IQ3);
+        std::vector<float> x((size_t) ctx * nq), y(x.size());
+        k_idx_score_T3<<<g, IK3>>>(q, w, wscale, Ki, p0, t0, nq, s3, ctx);
+        CK(cudaMemcpy(x.data(), s3, x.size() * 4, cudaMemcpyDeviceToHost));
+        float ms[2];
+        for (int v = 0; v < 2; ++v) {
+            CK(cudaEventRecord(e0));
+            for (int r = 0; r < 8; ++r) {
+                if (v == 0) k_idx_score_T3<<<g, IK3>>>(q, w, wscale, Ki, p0, t0, nq, s3, ctx);
+                else k_idx_score_H<<<g, IK3>>>(q, w, wscale, Ki, p0, t0, nq, s3, ctx);
+            }
+            CK(cudaEventRecord(e1)); CK(cudaEventSynchronize(e1));
+            CK(cudaEventElapsedTime(&ms[v], e0, e1));
+        }
+        CK(cudaMemcpy(y.data(), s3, y.size() * 4, cudaMemcpyDeviceToHost));
+        double se = 0, sr = 0;
+        for (int a = 0; a < nq; ++a)
+            for (int p = 0; p <= p0 + a; ++p) {
+                const double u = x[(size_t) a * ctx + p], z = y[(size_t) a * ctx + p];
+                se += (u - z) * (u - z), sr += u * u;
+            }
+        printf("k_idx_score_H: %.2f ms against T3's %.2f for %d queries; rms error %.1e of the rms score (%s)\n", ms[1] / 8, ms[0] / 8, nq, std::sqrt(se / sr),
+               cudaGetErrorString(cudaGetLastError()));
+    }
     return 0;
 }

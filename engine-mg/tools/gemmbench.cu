@@ -5,7 +5,7 @@
 //   C  f16 weights in memory, no Q4_K decoding (DenseH: a unit's 16 halves loaded twice)
 //   D  C and B: the MAC loop with its shared memory alone
 //   E  k_gemm<DenseK, 128, 8, 8, 4>           q4e's tile (2)
-//   nvcc -O3 -std=c++17 -arch=sm_60 -I../src -o gemmbench gemmbench.cu ; ./gemmbench [T] [reps]
+//   nvcc -O3 -std=c++17 -arch=sm_60 -DMG_PF3_BENCH -I../src -o gemmbench gemmbench.cu ; ./gemmbench [T] [reps]
 #include <cstring>
 #include <vector>
 

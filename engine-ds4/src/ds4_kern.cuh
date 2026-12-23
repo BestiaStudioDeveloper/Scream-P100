@@ -10,13 +10,23 @@
 
 namespace ds4 {
 
-constexpr int N = 4096, HC = 4, NC = 2;                       // the embedding, hyper-connection streams, cards
+#ifdef DS41   // DeepSeek V4.1 Flash (ds41_kern.cuh has what it does its own way)
+constexpr bool V41 = true;
+constexpr int N = 5120, QR = 1280, IH = 32, NEMAX = 384, FE = 2304, BN = 640;
+#else
+constexpr bool V41 = false;
+constexpr int N = 4096, QR = 1024, IH = 64, NEMAX = 256, FE = 2048, BN = 1024;
+#endif
+constexpr int HC = 4, NC = 2;                                 // N: the embedding; hyper-connection streams, cards
+constexpr int PN = N / BN, BW = BN / 32;                      // a row of N as PN values of each of a block's BN threads
+constexpr int HWN = V41 ? 24 : 20;                            // a sublayer's values that its write (and V4.1's next read) needs
+constexpr int PBITS = V41 ? 9 : 8;                            // bits of a pick in a word for the host
 constexpr int NH = 64, NHC = NH / NC, HD = 512;               // heads (a card's), their width; one K = V head of 512
-constexpr int QR = 1024, OG = 8, OGC = OG / NC, ORK = 1024;   // q's low rank, output groups (a card's), a group's low rank
+constexpr int OG = 8, OGC = OG / NC, ORK = 1024;              // QR: q's low rank; output groups (a card's), a group's low rank
 constexpr int RD = 64;                                        // RoPE on the last 64 dimensions of a head
 constexpr int WIN = 128, R4 = 4, R128 = 128;                  // the sliding window, the CSA and HCA compression ratios
-constexpr int IH = 64, ID = 128, ITOP = 512;                  // the indexer's heads, width, picked blocks
-constexpr int NEMAX = 256, TK = 6, FE = 2048, FEC = FE / NC;  // experts, picks a token, hidden units (a card's)
+constexpr int ID = 128, ITOP = 512;                           // the indexer's IH heads' width, picked blocks
+constexpr int TK = 6, FEC = FE / NC;                          // at most NEMAX experts, picks a token, FE hidden units (a card's)
 constexpr int NMIX = (2 + HC) * HC;                           // 24 mixing values a sublayer
 constexpr float SWLIM = 10.f;                                 // SwiGLU's clamp
 constexpr float HSC = 0.125f;                                 // hidden units are kept as f16 times this (|h| <= 100)
@@ -118,6 +128,7 @@ __device__ __forceinline__ void hc_comb(const float* m, float r, const float* ba
     }
     if (tid < 16) hw[4 + l] = c;
     if (tid < 4) hw[l] = 2.f * sigm(m[4 + l] * r * scale[1] + base[4 + l]);
+    if (V41 && tid < 4) hw[20 + l] = sigm(m[l] * r * scale[0] + base[l]) + heps;   // the next sublayer reads with them
 }
 // the comb as blocks in front of a longer kernel that does not need it: no launch and no event of its own (while a half is copied to the card
 // an event between two streams takes 5 us more: its semaphore queues up behind the copy's data on PCIe, bench/mb_chain.cu)
@@ -127,7 +138,7 @@ struct Comb {
     float heps;
     int iters;
     __device__ __forceinline__ void run(size_t t) const {
-        if (threadIdx.x < 32) hc_comb(mix + t * NMIX, rs[t], base, scale, hw + t * 20, heps, iters);
+        if (threadIdx.x < 32) hc_comb(mix + t * NMIX, rs[t], base, scale, hw + t * HWN, heps, iters);
     }
 };
 // ------------------------------------------------------------------ matrix x a few vectors
@@ -387,31 +398,32 @@ __global__ void __launch_bounds__(256) k_mvb(const uint16_t* __restrict__ W, int
 
 // ------------------------------------------------------------------ hyper-connections. st: [t][4 streams][4096]; rs[t]: 1 / the rms of its 16384
 // values; mix[t][24] = fn . streams; hw[t][20]: post (4), then comb[dst + 4 src] (16) for the write that follows the sublayer
-__global__ void __launch_bounds__(1024) k_start(const float* __restrict__ emb, float* __restrict__ st, float* __restrict__ rs, float eps) {
-    __shared__ float red[32];
+__global__ void __launch_bounds__(BN) k_start(const float* __restrict__ emb, float* __restrict__ st, float* __restrict__ rs, float eps, float* __restrict__ hw = nullptr) {
+    __shared__ float red[BW];
+    if (hw && threadIdx.x < 4) hw[(size_t) blockIdx.x * HWN + HWN - 4 + threadIdx.x] = threadIdx.x ? 0.f : 1.f;   // V4.1's first read: the first stream
     const int t = blockIdx.x;
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int i = threadIdx.x + 1024 * j;
+    for (int j = 0; j < PN; ++j) {
+        const int i = threadIdx.x + BN * j;
         const float e = emb[(size_t) t * N + i];
 #pragma unroll
         for (int h = 0; h < HC; ++h) st[(size_t) t * HC * N + h * N + i] = e;
         ss = fmaf(e, e, ss);
     }
-    ss = bsum<32>(ss, red);
+    ss = bsum<BW>(ss, red);
     if (threadIdx.x == 0) rs[t] = rsqrtf(ss / N + eps);
 }
 // the write: streams[dst] = post[dst] (card 0's part + card 1's) + sum_src comb[dst, src] streams[src]
-__device__ __forceinline__ void hc_write(const float (&full)[4], float* __restrict__ st, const float* __restrict__ hw, float* __restrict__ rs,
+__device__ __forceinline__ void hc_write(const float (&full)[PN], float* __restrict__ st, const float* __restrict__ hw, float* __restrict__ rs,
                                          float eps, float* red) {
     float w[20];
 #pragma unroll
     for (int i = 0; i < 20; ++i) w[i] = __ldg(hw + i);
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int i = threadIdx.x + 1024 * j;
+    for (int j = 0; j < PN; ++j) {
+        const int i = threadIdx.x + BN * j;
         const float a = st[i], b = st[N + i], c = st[2 * N + i], d = st[3 * N + i];
 #pragma unroll
         for (int h = 0; h < HC; ++h) {
@@ -420,20 +432,21 @@ __device__ __forceinline__ void hc_write(const float (&full)[4], float* __restri
             ss = fmaf(v, v, ss);
         }
     }
-    ss = bsum<32>(ss, red);
+    ss = bsum<BW>(ss, red);
     if (threadIdx.x == 0) *rs = rsqrtf(ss / (HC * N) + eps);
 }
-__global__ void __launch_bounds__(1024) k_join(const float* __restrict__ p0, const float* __restrict__ p1, float* __restrict__ st,
+__global__ void __launch_bounds__(BN) k_join(const float* __restrict__ p0, const float* __restrict__ p1, float* __restrict__ st,
                                                const float* __restrict__ hw, float* __restrict__ rs, float eps) {
-    __shared__ float red[32];
+    __shared__ float red[BW];
     const size_t t = blockIdx.x;
-    float full[4];
+    float full[PN];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) full[j] = p0[t * N + threadIdx.x + 1024 * j] + p1[t * N + threadIdx.x + 1024 * j];
-    hc_write(full, st + t * HC * N, hw + t * 20, rs + t, eps, red);
+    for (int j = 0; j < PN; ++j) full[j] = p0[t * N + threadIdx.x + BN * j] + p1[t * N + threadIdx.x + BN * j];
+    hc_write(full, st + t * HC * N, hw + t * HWN, rs + t, eps, red);
 }
 // the same with the other card's part from this card's inbox as it arrives; c: this card. X: this card's part goes to the other card first
 // (neighbouring words in one go: a product's rows by themselves, 8 bytes each over PCIe, take 30 us)
+#ifndef DS41
 __global__ void __launch_bounds__(1024) k_join_x(const float* __restrict__ part, unsigned long long* in, unsigned tag, int c, float* __restrict__ st,
                                                  const float* __restrict__ hw, float* __restrict__ rs, float eps, Send X) {
     __shared__ float red[32];
@@ -449,8 +462,10 @@ __global__ void __launch_bounds__(1024) k_join_x(const float* __restrict__ part,
     for (int j = 0; j < 4; ++j) full[j] = c ? full[j] + r24(mine[j]) : r24(mine[j]) + full[j];
     hc_write(full, st + t * HC * N, hw + t * 20, rs + t, eps, red);
 }
+#endif
 // the read: x[t] = rms(sum_h pre_h streams[h]) * nw; hw gets post and the Sinkhorn-normalized comb. xh / xs (the FFN's): x in f16
 // divided by 2^k so its largest value lies in [0.5, 1), and 2^k
+#ifndef DS41
 __global__ void __launch_bounds__(1024) k_hc_read(const float* __restrict__ st, const float* __restrict__ mix, const float* __restrict__ rs,
                                                   const float* __restrict__ base, const float* __restrict__ scale, const float* __restrict__ nw,
                                                   float* __restrict__ x, __half* __restrict__ xh, float* __restrict__ xs, float* __restrict__ hw,
@@ -491,6 +506,7 @@ __global__ void __launch_bounds__(1024) k_hc_read(const float* __restrict__ st, 
     }
     if (iters > 0 && tid < 32) hc_comb(m, r, base, scale, hw + t * 20, heps, iters);
 }
+#endif
 // a window between two sublayers in one kernel: the cards' join, the 24 mixes and the streams' reading for the next one. A token is PB
 // blocks of NT threads; what all of them need (the mixes, the sums of squares, the largest value) goes through words of the card's memory
 // that carry their own "ready" (tag << 32 | a float), added in the same order everywhere. A token's blocks have to be on the card together:
@@ -667,9 +683,10 @@ __global__ void k_unweave(const float4* __restrict__ Wt, float* __restrict__ W) 
 __global__ void k_hc_comb(const float* __restrict__ mix, const float* __restrict__ rs, const float* __restrict__ base, const float* __restrict__ scale,
                           float* __restrict__ hw, float heps, int iters) {
     const size_t t = blockIdx.x;
-    hc_comb(mix + t * NMIX, rs[t], base, scale, hw + t * 20, heps, iters);
+    hc_comb(mix + t * NMIX, rs[t], base, scale, hw + t * HWN, heps, iters);
 }
 // the last read before the output matrix: x[t] = rms(sum_h pre_h streams[h]) * nw, 4 mixing values, no Sinkhorn
+#ifndef DS41
 __global__ void __launch_bounds__(1024) k_hc_head(const float* __restrict__ st, const float* __restrict__ mix, const float* __restrict__ rs,
                                                   const float* __restrict__ base, const float* __restrict__ scale, const float* __restrict__ nw,
                                                   float* __restrict__ x, float eps, float heps) {
@@ -689,6 +706,7 @@ __global__ void __launch_bounds__(1024) k_hc_head(const float* __restrict__ st, 
 #pragma unroll
     for (int j = 0; j < 4; ++j) x[t * N + threadIdx.x + 1024 * j] = v[j] * sc * nw[threadIdx.x + 1024 * j];
 }
+#endif
 
 // ------------------------------------------------------------------ attention: the K = V rows, the compressors' states
 struct Ring {   // rows by position: row(p) = base + ((p + add) & mask) * width
@@ -810,7 +828,7 @@ __global__ void __launch_bounds__(HD / 4) k_qw(float* __restrict__ q, int heads,
     const int tid = threadIdx.x, t = blockIdx.y, d = tid * 4;
     float4* x = (float4*) (q + ((size_t) t * heads + blockIdx.x) * HD) + tid;
     float4 v = *x;
-    const float sc = rsqrtf(bsum<4>(fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, v.x * v.x))), red) / HD + eps);
+    const float sc = V41 ? 1.f : rsqrtf(bsum<4>(fmaf(v.w, v.w, fmaf(v.z, v.z, fmaf(v.y, v.y, v.x * v.x))), red) / HD + eps);   // (V4.1's queries have no norm)
     v.x *= sc, v.y *= sc, v.z *= sc, v.w *= sc;
     if (d >= HD - RD) {
         const float2 f = *(const float2*) (freq + ((d - (HD - RD)) >> 1));
@@ -822,8 +840,8 @@ __global__ void __launch_bounds__(HD / 4) k_qw(float* __restrict__ q, int heads,
 // ------------------------------------------------------------------ the indexer: score[t][b] = sum_h w[t][h] relu(q[t][h] . k[b]) / sqrt(128 * 64)
 // for the blocks complete at p0 + t; a thread a key, its 128 values in registers; grid (keys / 128, T)
 __global__ void __launch_bounds__(128) k_idx_score(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki, int p0,
-                                                   int t0, int ld, float* __restrict__ score) {
-    const int b = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y, n = (p0 + t0 + t + 1) / R4;
+                                                   int t0, int ld, float* __restrict__ score, int ratio = R4) {
+    const int b = blockIdx.x * 128 + threadIdx.x, t = blockIdx.y, n = (p0 + t0 + t + 1) / ratio;
     if (blockIdx.x * 128 >= (unsigned) n) return;
     __shared__ __align__(16) float qs[2][ID][4];   // 4 heads of a step, double buffered
     float k[ID];
@@ -875,11 +893,11 @@ __device__ __forceinline__ float wsum8(const float (&v)[8]) {
 }
 // the same scores for the few blocks of a window's tokens: a warp keeps 8 heads' queries in registers (a lane 4 dimensions) and walks
 // keys, the block's 8 warps hold the 64 heads. At most KIB keys a block. grid (B, T)
-constexpr int KIB = 256;
-__global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki, int p0,
-                                                     int t0, int ld, float* __restrict__ score) {
-    __shared__ float part[8][KIB];
-    const int t = blockIdx.y, n = (p0 + t0 + t + 1) / R4, lane = threadIdx.x & 31, hg = threadIdx.x >> 5, B = gridDim.x;
+constexpr int KIB = 256, HGN = IH / 8;   // (V4.1's 32 heads: 4 warps)
+__global__ void __launch_bounds__(32 * HGN) k_idx_score_w(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ Ki, int p0,
+                                                     int t0, int ld, float* __restrict__ score, int ratio = R4) {
+    __shared__ float part[HGN][KIB];
+    const int t = blockIdx.y, n = (p0 + t0 + t + 1) / ratio, lane = threadIdx.x & 31, hg = threadIdx.x >> 5, B = gridDim.x;
     const float* qt = q + ((size_t) (t0 + t) * IH + hg * 8) * ID + 4 * lane;
     float4 qv[8];
 #pragma unroll
@@ -901,12 +919,12 @@ __global__ void __launch_bounds__(256) k_idx_score_w(const float* __restrict__ q
         }
     }
     __syncthreads();
-    for (int j = threadIdx.x; j < i; j += 256) {
+    for (int j = threadIdx.x; j < i; j += 32 * HGN) {
         const int b = blockIdx.x + j * B;
         if (b >= n) break;
         float a = part[0][j];
 #pragma unroll
-        for (int g = 1; g < 8; ++g) a += part[g][j];
+        for (int g = 1; g < HGN; ++g) a += part[g][j];
         score[(size_t) t * ld + b] = a;
     }
 }
@@ -980,11 +998,11 @@ __device__ __forceinline__ void tk_select_list(KeyAt key_at, PosAt pos_at, int n
     }
 }
 __global__ void __launch_bounds__(1024) k_topk(const float* __restrict__ score, int ld, int p0, int t0, int* __restrict__ list,
-                                               unsigned* __restrict__ cand) {
+                                               unsigned* __restrict__ cand, int ratio = R4) {
     __shared__ unsigned smp[TKS];
     __shared__ int wc[8 * 32], we[8 * 32];
     __shared__ int tot_s[2];
-    const int qi = blockIdx.x, tok = t0 + qi, n = (p0 + tok + 1) / R4;
+    const int qi = blockIdx.x, tok = t0 + qi, n = (p0 + tok + 1) / ratio;
     if (n <= ITOP) return;
     const float* sc = score + (size_t) qi * ld;
     int* out = list + (size_t) tok * ITOP;
@@ -1485,8 +1503,8 @@ __global__ void __launch_bounds__(256) k_att_vx(const float* __restrict__ S, int
 // lower number), or the token's fixed experts (fix: [t][6]); weights without the bias, normalized, times 1.5. A block of 256 a token
 __global__ void __launch_bounds__(NEMAX) k_router(const float* __restrict__ logit, int ne, const float* __restrict__ bias, const uint8_t* __restrict__ fix,
                                                   float scale, int* __restrict__ sel, float* __restrict__ wsel, int* hsel, float* hwsel) {
-    __shared__ float cv[8];
-    __shared__ int ci[8];
+    __shared__ float cv[NEMAX / 32];
+    __shared__ int ci[NEMAX / 32];
     __shared__ int pick[TK];
     const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const float* l = logit + (size_t) t * ne;
@@ -1509,12 +1527,12 @@ __global__ void __launch_bounds__(NEMAX) k_router(const float* __restrict__ logi
             }
             if (lane == 0) cv[w] = v, ci[w] = i;
             __syncthreads();
-            if (tid < 8) {
+            if (tid < NEMAX / 32) {
                 v = cv[tid], i = ci[tid];
             } else
                 v = -INFINITY, i = 0x7fffffff;
             if (w == 0) {
-                for (int o = 4; o; o >>= 1) {
+                for (int o = V41 ? 8 : 4; o; o >>= 1) {
                     const float v2 = __shfl_xor_sync(0xffffffffu, v, o);
                     const int i2 = __shfl_xor_sync(0xffffffffu, i, o);
                     if (v2 > v || (v2 == v && i2 < i)) v = v2, i = i2;
@@ -1537,7 +1555,7 @@ __global__ void __launch_bounds__(NEMAX) k_router(const float* __restrict__ logi
 }
 // k_router's picks, order and weights (ties: the lower number) without its six rounds across the block: each warp its own TK best in order,
 // warp 0 then the best TK of those
-// host: the picks as tag << 8 | pick behind their weights (and xs, the scale of the host's copy of x), so that the host sees them while the
+// host: the picks as tag << PBITS | pick behind their weights (and xs, the scale of the host's copy of x), so that the host sees them while the
 // kernel still runs: no event
 struct Host {
     volatile uint32_t* sel = nullptr;
@@ -1547,7 +1565,7 @@ struct Host {
 };
 __device__ __forceinline__ void router2_body(int t, const float* __restrict__ logit, int ne, const float* __restrict__ bias,
                                              const uint8_t* __restrict__ fix, float scale, int* __restrict__ sel, float* __restrict__ wsel,
-                                             const float* xs, Host H, float* cv, int* ci) {
+                                             const float* xs, Host H, float* cv, int* ci) {   // cv, ci: [warps][TK]
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
     const float* l = logit + (size_t) t * ne;
     auto score = [&](int e) {
@@ -1574,6 +1592,25 @@ __device__ __forceinline__ void router2_body(int t, const float* __restrict__ lo
         }
         __syncthreads();
         if (w) return;
+        if (V41) {   // 12 warps: three candidates a lane
+            float c[3];
+            int ic[3];
+#pragma unroll
+            for (int j = 0; j < 3; ++j) {
+                const int o = lane + 32 * j;
+                c[j] = o < NEMAX / 32 * TK ? cv[o] : -INFINITY, ic[j] = o < NEMAX / 32 * TK ? ci[o] : 0x7fffffff;
+            }
+            for (int k = 0; k < TK; ++k) {
+                float v = c[0];
+                int i = ic[0];
+#pragma unroll
+                for (int j = 1; j < 3; ++j) if (c[j] > v || (c[j] == v && ic[j] < i)) v = c[j], i = ic[j];
+                best(v, i);
+#pragma unroll
+                for (int j = 0; j < 3; ++j) if (ic[j] == i) c[j] = -INFINITY;
+                if (lane == k) mine_pick = i;
+            }
+        } else {
         float a = lane < 24 ? cv[lane] : -INFINITY, b = lane < 24 ? cv[24 + lane] : -INFINITY;
         const int ia = lane < 24 ? ci[lane] : 0x7fffffff, ib = lane < 24 ? ci[24 + lane] : 0x7fffffff;
         for (int k = 0; k < TK; ++k) {
@@ -1584,6 +1621,7 @@ __device__ __forceinline__ void router2_body(int t, const float* __restrict__ lo
             if (i == ia) a = -INFINITY;
             if (i == ib) b = -INFINITY;
             if (lane == k) mine_pick = i;
+        }
         }
     } else {
         if (w) return;
@@ -1598,14 +1636,14 @@ __device__ __forceinline__ void router2_body(int t, const float* __restrict__ lo
             H.w[o] = s / sum * scale;
             if (H.xs && tid == 0) H.xs[t] = xs[t];
             __threadfence_system();
-            H.sel[o] = H.tag << 8 | (uint32_t) mine_pick;
+            H.sel[o] = H.tag << PBITS | (uint32_t) mine_pick;
         }
     }
 }
 __global__ void __launch_bounds__(NEMAX) k_router2(const float* __restrict__ logit, int ne, const float* __restrict__ bias, const uint8_t* __restrict__ fix,
                                                    float scale, int* __restrict__ sel, float* __restrict__ wsel, const float* xs, Host H) {
-    __shared__ float cv[64];
-    __shared__ int ci[64];
+    __shared__ float cv[NEMAX / 32 * TK + 16];
+    __shared__ int ci[NEMAX / 32 * TK + 16];
     router2_body(blockIdx.x, logit, ne, bias, fix, scale, sel, wsel, xs, H, cv, ci);
 }
 // the same, and behind its T blocks the shared expert's gate and up: they fill the time until the host has planned the experts. grid (T + rows / 16)
@@ -1614,8 +1652,8 @@ __global__ void __launch_bounds__(NEMAX) k_router_gu(const float* __restrict__ l
                                                      float scale, int* __restrict__ sel, float* __restrict__ wsel, const float* xs, Host H,
                                                      const int8_t* __restrict__ Q, const uint16_t* __restrict__ S, int ncols, int nrows,
                                                      const float* __restrict__ x, float* __restrict__ y) {
-    __shared__ float cv[64];
-    __shared__ int ci[64];
+    __shared__ float cv[NEMAX / 32 * TK + 16];
+    __shared__ int ci[NEMAX / 32 * TK + 16];
     if (blockIdx.x < T) router2_body(blockIdx.x, logit, ne, bias, fix, scale, sel, wsel, xs, H, cv, ci);
     else mvs_body<T, 2, false>(blockIdx.x - T, Q, S, ncols, nrows, x, ncols, 0, y, nrows, 0);
 }
@@ -1625,6 +1663,7 @@ __global__ void k_swiglu(const float* __restrict__ gu, int T, float* __restrict_
     if (i < FEC) h[(size_t) t * FEC + i] = swiglu(gu[(size_t) t * 2 * FEC + i], gu[(size_t) t * 2 * FEC + FEC + i]);
 }
 
+#ifndef DS41
 // ------------------------------------------------------------------ the experts of a few tokens: f16 products two at a time (the FP16 trick), f32
 // sums. A unit = 32 columns: IQ2_XS 4 codes of 9 bits (8 magnitudes a code) + 7 signs, a scale a 16; IQ3_XXS 8 codes of 8 bits (4
 // magnitudes) and a word with 4 x 7 signs and the scale; MXFP4 32 nibbles and an exponent. Codebooks as f16 pairs in shared memory.
@@ -1909,6 +1948,7 @@ __global__ void __launch_bounds__(256) k_exp_dn(const Jobs jobs, ExpMat D, ExpTa
         }
     }
 }
+#endif
 // part[t] += the token's picks this card computed (bits of mask[t]) in pick order, then the CPU's experts (hy: mapped rows)
 // grid (N / 2 / 256, T); a thread's values lie N / 2 apart
 __global__ void k_exp_sum(const float* __restrict__ y, uint4 mask, const float* __restrict__ hy, float* __restrict__ part, Send X) {
@@ -1979,23 +2019,23 @@ __global__ void __launch_bounds__(1024) k_argmax_p(const float* __restrict__ x, 
     if (threadIdx.x == 0) out[0] = v, out[1] = __int_as_float(base + bi[0]), out[2] = e;
 }
 // the draft head's input: rows of N, each its rms norm times w; then streams[t][h] = e[t] + h[t][h] and the streams' 1 / rms
-__global__ void __launch_bounds__(1024) k_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, float eps) {
-    __shared__ float red[32];
+__global__ void __launch_bounds__(BN) k_rms(const float* __restrict__ x, const float* __restrict__ w, float* __restrict__ y, float eps) {
+    __shared__ float red[BW];
     const float *a = x + (size_t) blockIdx.x * N + threadIdx.x, *b = w + threadIdx.x;
-    float v[4], ss = 0.f;
+    float v[PN], ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) v[j] = a[1024 * j], ss = fmaf(v[j], v[j], ss);
-    const float sc = rsqrtf(bsum<32>(ss, red) / N + eps);
+    for (int j = 0; j < PN; ++j) v[j] = a[BN * j], ss = fmaf(v[j], v[j], ss);
+    const float sc = rsqrtf(bsum<BW>(ss, red) / N + eps);
 #pragma unroll
-    for (int j = 0; j < 4; ++j) y[(size_t) blockIdx.x * N + threadIdx.x + 1024 * j] = v[j] * sc * b[1024 * j];
+    for (int j = 0; j < PN; ++j) y[(size_t) blockIdx.x * N + threadIdx.x + BN * j] = v[j] * sc * b[BN * j];
 }
-__global__ void __launch_bounds__(1024) k_mtp_in(const float* __restrict__ e, const float* __restrict__ h, float* __restrict__ st, float* __restrict__ rs, float eps) {
-    __shared__ float red[32];
+__global__ void __launch_bounds__(BN) k_mtp_in(const float* __restrict__ e, const float* __restrict__ h, float* __restrict__ st, float* __restrict__ rs, float eps) {
+    __shared__ float red[BW];
     const size_t t = blockIdx.x;
     float ss = 0.f;
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int i = threadIdx.x + 1024 * j;
+    for (int j = 0; j < PN; ++j) {
+        const int i = threadIdx.x + BN * j;
         const float a = e[t * N + i];
 #pragma unroll
         for (int k = 0; k < HC; ++k) {
@@ -2003,7 +2043,7 @@ __global__ void __launch_bounds__(1024) k_mtp_in(const float* __restrict__ e, co
             st[(t * HC + k) * N + i] = v, ss = fmaf(v, v, ss);
         }
     }
-    ss = bsum<32>(ss, red);
+    ss = bsum<BW>(ss, red);
     if (threadIdx.x == 0) rs[t] = rsqrtf(ss / (HC * N) + eps);
 }
 

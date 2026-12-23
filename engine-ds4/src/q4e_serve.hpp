@@ -57,7 +57,7 @@ public:
     virtual const std::vector<int>& tokens() const = 0;
     // keep at most the first p positions. The recurrent states (GDN, conv, PLE's history) go back only to a copy the engine
     // kept, or to 0: the answer is where the conversation is now, 0 <= kept <= p, and tokens() has that many
-    virtual int rewind(int p) = 0;
+    virtual int rewind(int p, int total) = 0;   // total: the tokens of the text that comes now, the kept ones with them
     // read ids[0 .. n) at positions tokens().size() .. in chunks of the engine's choice; after each chunk
     // chunk_done(read so far, of n) and false stops the read there (the part read stays). Returns the greedy next token
     // after the last id (logits(0) its row), -1 when stopped

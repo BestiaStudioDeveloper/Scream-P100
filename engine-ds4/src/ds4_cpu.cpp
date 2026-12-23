@@ -1,6 +1,9 @@
 // ds4_cpu.cpp (22 Dec 2026): see ds4_cpu.hpp. Weights as bytes times 16-bit activations (AVX-512 VNNI, two byte products), scaled and summed in
 // FP32. Built with -mavx512f -mavx512bw -mavx512dq -mavx512vl -mavx512vnni -mfma -mf16c -mbmi2; supported() is checked at run time.
 #include "ds4_cpu.hpp"
+#ifdef DS41
+#include "ds41_cpu.hpp"
+#endif
 
 #include <immintrin.h>
 
@@ -8,9 +11,13 @@
 #include <cmath>
 
 namespace ds4 {
+#if defined(DS41) && defined(__AVX512VNNI__)
+const Tables41 T41;
+#endif
 namespace {
-constexpr int FEh = 1024, Nn = 4096, CG = 32, CD = 128;   // a card's hidden units; rows a chunk of gate / up (of both) and of down
+constexpr int FEh = EH, Nn = EN, CG = 32, CD = 128;   // a card's hidden units; rows a chunk of gate / up (of both) and of down
 #ifdef __AVX512VNNI__
+#ifndef DS41
 struct Tables {
     alignas(64) uint64_t g2[512];     // IQ2_XS: 8 magnitudes (bytes)
     alignas(64) uint32_t g3[256];     // IQ3_XXS: 4
@@ -20,6 +27,7 @@ struct Tables {
     }
 };
 const Tables T;
+#endif
 // 64 weights as magnitudes (u8) and signs (a bit each) times x: 16 sums of 4 products. B8: x is a byte (its step belongs to 256 values, bs of
 // the dot products below); else x = 256 hi + lo (hi signed, lo unsigned) of one step a token
 template <bool B8> inline __m512i mul64(__m512i mag, __mmask64 sg, const int8_t* hi, const uint8_t* lo) {
@@ -29,6 +37,33 @@ template <bool B8> inline __m512i mul64(__m512i mag, __mmask64 sg, const int8_t*
     const __m512i b = _mm512_dpbusd_epi32(z, _mm512_loadu_si512(lo), _mm512_mask_sub_epi8(mag, sg, z, mag));
     return _mm512_add_epi32(_mm512_slli_epi32(a, 8), b);
 }
+#ifdef DS41
+template <uint32_t TY> inline float dot41(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo) {
+    const __m512i lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    Row41 R(f, half, r, 0);
+    __m512 acc = _mm512_setzero_ps();
+    for (int i = 0; i < f.un / 2; ++i, R.code += 2 * R.cb, R.aux += 2 * R.ab, R.a2 += 2 * R.a2b, hi += 64, lo += 64) {
+        if (!(i & 7)) _mm_prefetch((const char*) R.code + 1024, _MM_HINT_T0), _mm_prefetch((const char*) R.aux + 1024, _MM_HINT_T0);
+        __m512i mag;
+        __mmask64 sg;
+        __m128i sc;
+        pair41<TY, 1>(R.code, R.aux, R.a2, mag, sg, sc);
+        const __m512 k = _mm512_permutexvar_ps(lane, _mm512_castps128_ps512(_mm_mul_ps(_mm_cvtepi32_ps(sc), _mm_set1_ps(R.step(i)))));
+        acc = _mm512_fmadd_ps(_mm512_cvtepi32_ps(mul64<false>(mag, sg, hi, lo)), k, acc);
+    }
+    return _mm512_reduce_add_ps(acc);
+}
+template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r, const int8_t* hi, const uint8_t* lo, const float*) {
+    static_assert(!B8 || true);
+    switch (f.type) {
+        case q4e::G_IQ1_S: return dot41<q4e::G_IQ1_S>(f, half, r, hi, lo);
+        case q4e::G_IQ1_M: return dot41<q4e::G_IQ1_M>(f, half, r, hi, lo);
+        case q4e::G_IQ2_XXS: return dot41<q4e::G_IQ2_XXS>(f, half, r, hi, lo);
+        case q4e::G_IQ2_XS: return dot41<q4e::G_IQ2_XS>(f, half, r, hi, lo);
+        default: return dot41<q4e::G_IQ2_S>(f, half, r, hi, lo);
+    }
+}
+#else
 inline float half1(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
 template <bool B8> inline float dot_iq2(const uint8_t* code, const uint8_t* aux, const uint16_t* dp, int sb, const int8_t* hi, const uint8_t* lo, const float* bs) {
     const __m512i par = _mm512_broadcast_i32x4(_mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
@@ -102,6 +137,7 @@ template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r,
     if (f.type == q4e::G_IQ3_XXS) return dot_iq3<B8>(code, aux, d, f.sb, hi, lo, bs);
     return dot_mx<B8>(code, aux, f.sb, hi, lo, bs);
 }
+#endif
 // n values as bytes of a step each 256 (their largest at 127), as llama.cpp's own CPU code has them
 void split8(const float* x, int n, int8_t* hi, float* bs) {
     for (int b = 0; b < n / 256; ++b, x += 256, hi += 256) {
@@ -131,7 +167,12 @@ template <bool B8> inline float dot(const MatFmt& f, const uint8_t* half, int r,
     float w[Nn];
     unpack_row(f, half, r, w);
     float s = 0;
-    for (int i = 0; i < 256 * f.sb; ++i) s += w[i] * (B8 ? (float) hi[i] * bs[i / 256] : (float) (256 * hi[i] + lo[i]));
+#ifdef DS41
+    const int n = 32 * f.un;
+#else
+    const int n = 256 * f.sb;
+#endif
+    for (int i = 0; i < n; ++i) s += w[i] * (B8 ? (float) hi[i] * bs[i / 256] : (float) (256 * hi[i] + lo[i]));
     return s;
 }
 void split8(const float* x, int n, int8_t* hi, float* bs) {
@@ -239,7 +280,7 @@ void CpuExperts::start(const CpuExpert* e, int n, int Tn, float* y) {
     }
 }
 void CpuExperts::split(const float* x, int n, int i) {
-    if (bits8) split8(x, n, xhi(i), xst(i)), st_[(size_t) i] = 1.f;
+    if (bits8 && EN == 4096) split8(x, n, xhi(i), xst(i)), st_[(size_t) i] = 1.f;
     else st_[(size_t) i] = split16(x, n, xhi(i), xlo(i));
 }
 template <bool B8> void CpuExperts::gu(int c) {
@@ -248,7 +289,7 @@ template <bool B8> void CpuExperts::gu(int c) {
     float *he = h_.data() + (size_t) i * 2 * FEh, *h = he + r0;
     // (all a row's loop reads is this thread's own: a line shared with a counter other threads write costs an expert 0.42 ms instead of 0.28)
     const float st = st_[(size_t) e.t];
-    const MatFmt fg = e.f->gate, fu = e.f->up;
+    const MatFmt fg = e.f[k]->gate, fu = e.f[k]->up;
     const uint8_t *half = e.half[k], *lo = xlo(e.t);
     const int8_t* hi = xhi(e.t);
     const float* bs = xst(e.t);
@@ -275,9 +316,9 @@ template <bool B8> void CpuExperts::down(int c) {
         const uint8_t* lo = xlo(T_ + i);
         const float* bs = xst(T_ + i);
         const float w = e.w * st_[(size_t) (T_ + i)];
-        const MatFmt fd = e.f->down;
+        const MatFmt f0 = e.f[0]->down, f1 = e.f[1]->down;
         const uint8_t *h0 = e.half[0], *h1 = e.half[1];
-        for (int r = 0; r < CD; ++r) y[r] += w * (dot<B8>(fd, h0, r0 + r, hi, lo, bs) + dot<B8>(fd, h1, r0 + r, hi + FEh, lo + FEh, bs + FEh / 256));
+        for (int r = 0; r < CD; ++r) y[r] += w * (dot<B8>(f0, h0, r0 + r, hi, lo, bs) + dot<B8>(f1, h1, r0 + r, hi + FEh, lo + FEh, bs + FEh / 256));
     }
     std::memcpy(y_ + (size_t) t * Nn + r0, y, sizeof y);
 }
@@ -285,7 +326,7 @@ void CpuExperts::work() {
     for (;;) {
         const int c = next_.fetch_add(1, std::memory_order_acq_rel);
         if (c >= ntot_) return;
-        if (bits8) { if (c < ngu_) gu<true>(c); else down<true>(c - ngu_); }
+        if (bits8 && EN == 4096) { if (c < ngu_) gu<true>(c); else down<true>(c - ngu_); }
         else if (c < ngu_) gu<false>(c); else down<false>(c - ngu_);
         done_.fetch_add(1, std::memory_order_acq_rel);
     }

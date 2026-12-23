@@ -13,9 +13,9 @@
 namespace ds4 {
 
 struct CpuExpert {
-    const HalfFmt* f;
+    const HalfFmt* f[2];      // the halves' formats
     const uint8_t* half[2];   // card 0's and card 1's half
-    const float* x;           // the token's FFN input [4096]
+    const float* x;           // the token's FFN input [EN]
     float w;                  // its weight
     int t;                    // its token's place in the window
 };
@@ -26,7 +26,7 @@ public:
     explicit CpuExperts(int threads);
     ~CpuExperts();
     static bool supported();   // AVX-512 F / BW / DQ / VL / VNNI
-    // y[t][4096] = the sum of token t's experts in their order here (sorted by t), for t < T; tokens without experts get zeros.
+    // y[t][EN] = the sum of token t's experts in their order here (sorted by t), for t < T; tokens without experts get zeros.
     // start() returns at once, wait() helps and returns when all is done
     void start(const CpuExpert* e, int n, int T, float* y);
     void wait();
@@ -42,11 +42,11 @@ private:
     std::vector<std::thread> th_;
     std::vector<CpuExpert> e_;
     std::vector<int> first_;          // [T + 1] the tokens' first experts
-    std::vector<float> h_, st_;       // [expert][2048]; the steps of the split vectors: tokens, then experts
-    std::vector<uint8_t> x_;          // their bytes: [vector][4096 hi | 4096 lo]
+    std::vector<float> h_, st_;       // [expert][2 EH]; the steps of the split vectors: tokens, then experts
+    std::vector<uint8_t> x_;          // their bytes: [vector][EN hi | EN lo]
     uint8_t* xb_ = nullptr;           // x_ from a cache line's start: a 64-byte load across two lines costs twice (an expert 0.45 ms instead of 0.29)
-    int8_t* xhi(int i) { return (int8_t*) xb_ + (size_t) i * 8192; }
-    uint8_t* xlo(int i) { return xb_ + (size_t) i * 8192 + 4096; }
+    int8_t* xhi(int i) { return (int8_t*) xb_ + (size_t) i * 2 * EN; }
+    uint8_t* xlo(int i) { return xb_ + (size_t) i * 2 * EN + EN; }
     float* xst(int i) { return (float*) xlo(i); }   // (8 bits: the steps in the low bytes' place)
     std::vector<std::atomic<int>> left_;   // gate / up chunks an expert still has
     float* y_ = nullptr;

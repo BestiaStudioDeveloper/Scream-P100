@@ -1,14 +1,18 @@
-# engine-ds4: DeepSeek V4 Flash on two Tesla P100
+# engine-ds4: DeepSeek V4 Flash and V4.1 Flash on two Tesla P100
 
-Our own CUDA engine for DeepSeek V4 Flash (284B, 43 layers of 256 experts, 6 a token) as Unsloth's `UD-Q2_K_XL` GGUF (97 GB) on two 16 GB
-P100s, with the experts in RAM and a CPU that helps. Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
+Our own CUDA engine for two DeepSeek models on two 16 GB P100s, with the experts in RAM and a CPU that helps:
+- **V4 Flash**: 284B, 43 layers of 256 experts, 6 a token, as Unsloth's `UD-Q2_K_XL` GGUF (97 GB);
+- **V4.1 Flash** (the 1214 release): 552B, 40 layers of 384 experts, 6 a token, as ISTA DASLab's `IQ1_M` GGUF (121 GB), and beside it the Engram
+  table, 197B more (111 GB), which stays on the disk. [Its own part of this page](#deepseek-v41-flash).
+
+Written from scratch with what engine-q4e (Qwen4) and engine-m5n (Mistral 5 Nano) taught us.
 
 > ⚠️ **Test build, measured on one machine only.** Nobody else has run it yet. Reports are welcome in the
 > [issues](https://github.com/Megla123/Scream-P100/issues): your cards, CPU and RAM, the engine's first lines and its tok/s.
 
 ![DeepSeek V4 Flash on two Tesla P100: 974 tok/s reading, 50 tok/s writing](../docs/ds4-1223.jpg)
 
-## Speed (23 Dec 2026)
+## Speed of V4 Flash (23 Dec 2026)
 Two P100 16 GB at 175 W (PCIe x16, card to card), i9-10900X, 147 GB of RAM in unequal DIMMs, one conversation, greedy.
 
 | Reading | s | tok/s | first version | | Writing, 200-300 tokens | tok/s | with the model's draft head |
@@ -35,6 +39,56 @@ Short prompts are bound by the experts they miss, not by arithmetic: a new subje
 | the same without the CPU | 3,973 | 0.015 | 3,744 | 1.867 / 1.869 |
 
 llama.cpp's CPU path rounds activations to 8 bits itself, so part of this is its own. The noise of a mean -log p is 0.004 for the long text and 0.011 for the short one.
+
+## DeepSeek V4.1 Flash
+![DeepSeek V4.1 Flash on two Tesla P100: 1,278 tok/s reading, 35 tok/s writing](../docs/ds41-1223.jpg)
+
+Nearly twice the parameters of V4 Flash, and it reads long prompts faster: its experts take 1.8 bits a weight instead of 2.6, and its last layers skip
+most of a prompt. The same two cards at 175 W, the same PC, one conversation, greedy; the model and the Engram table on a SATA SSD.
+
+| Reading | a new text | | the same text again | | | Writing 200-300 tokens, no drafts | tok/s |
+|---|---:|---:|---:|---:|---|---|---:|
+| 30,855 tokens | 27.4 s | **1,125** | 26.4 s | 1,169 | | code | 34.3 |
+| 16,384 | 12.8 s | **1,278** | 12.7 s | 1,294 | | an essay | 36.0 |
+| 8,192 | 9.7 s | 847 | 7.6 s | 1,079 | | reasoning | 35.7 |
+| 3,648 | 6.3 s | 583 | 5.0 s | 725 | | after 30,855 tokens | 35.2 |
+| 2,000 | 4.9 s | 409 | 3.9 s | 518 | | | |
+| 1,000 | 4.0 s | 252 | 3.2 s | 314 | | | |
+| 300 | 2.5 s | 119 | 2.0 s | 154 | | | |
+
+"A new text": no expert in VRAM and none of the Engram table's rows in the page cache. "Again": the experts of the text before are there, and the rows.
+Runs differ: 30,855 tokens took between 22.5 s (1,374 tok/s) and 27.4 s on the same day. Through the server a 19,781-token prompt was read at 992 tok/s.
+
+**Right?** Against llama.cpp's CPU path (commit 00756de) on the same files:
+
+| | Tokens | mean KL | the same top-1 |
+|---|---:|---:|---:|
+| windows of 3 tokens | 456 | 0.014 | 95.2 % |
+| one chunk, shared with the CPU | 3,973 | 0.0052 | 97.2 % |
+| the same without the CPU | 3,973 | 0.0055 | 97.0 % |
+
+**What is different in V4.1, and how the engine does it**
+- **IQ1 and IQ2 experts.** Eight mixes of IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS and IQ2_S. The cards and the CPU (AVX-512 VNNI) compute them from the codes: grid indexes
+  become two bits a value once, at the start, and nothing is stored larger than in the file.
+- **Engram.** Two layers read 24 rows a token from a table of 768 million short ones, picked by a hash of the last tokens. The table stays on the disk; 96 readers
+  fetch a chunk's rows ahead of the layer that needs them. A fast SSD helps with new texts.
+- **Shared compressed rows.** Most layers read the rows and the picks of an earlier one, so a long context takes little memory. The layers behind
+  the last source compute only the tokens that still count: of a chunk in the middle of a prompt, none.
+- **The CPU** takes 40 % of a long chunk's experts here (V4: 36 %).
+- **A reply is not repeatable to the bit** while the CPU computes experts: who takes a missing one, a card or the CPU, depends on who is free first, and their
+  roundings differ. Of 24 greedy tokens the test's repeats kept 14 to 24. With `DS4_CPU_THREADS=0` all repeats were identical, at a lower speed.
+
+**What it needs:** about 115 GB of page-locked RAM for the experts, so **128 GB is the minimum** (measured with 147 GB; nobody has tried 128 yet), 232 GB of
+disk, and the CPU as above. Loading takes about 5 minutes from a SATA SSD.
+
+```bash
+MODEL=v41 ARCH=sm_60 bash build.sh        # the engine: ./ds41 (one program a model)
+# the tokenizer as below, but with llama.cpp from 23 Dec 2026 or later (00756de)
+hf download ISTA-DASLab/DeepSeek-V4.1-Flash-1214-GSQ-RCO-GGUF --include "*IQ1_M-0000*" "*Engram*" --local-dir /data/ds41
+DS4_ENGRAM=/data/ds41/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL.gguf serve/run_server.sh --port 8080 -c 64k \
+    --model /data/ds41/DeepSeek-V4.1-Flash-1214-GSQ-RCO-IQ1_M-00001-of-00005.gguf
+```
+The server sees from the file which model it is, and speaks its template and its tool calls. Only `IQ1_M` has been run. Its drafter, DSpark, is next.
 
 ## How it works
 - **Half of everything on each card.** Every layer runs on both: 32 of the 64 heads, half of every expert's hidden units, half of the output
@@ -152,7 +206,7 @@ Every idea was measured alone, on the real model where not said otherwise.
 | Its threads pinned to cores, 18 or 20 threads, prefetching, table lookups for unpacking | 0 to 1 %, or slower |
 | An even split of cards, link and CPU by a cost model (1,000 to 4,096 tokens) | 10 to 20 % slower than giving the CPU the least picked experts |
 
-Not tried: DeepSeek's DSpark drafter (~7 GB, which would have to come out of the slots). V4.1 Flash is next.
+Not tried: DeepSeek's DSpark drafter for V4 Flash (~7 GB, which would have to come out of the slots).
 
 **Peer writes: keep a kernel's to one 64 KiB page.** A kernel that writes into the other card's memory across two 64 KiB pages took 86 to 126 us
 instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 tokens fit one page.
@@ -162,12 +216,12 @@ instead of 12 to 13. The exchange packs two 24-bit floats a word so that 4 token
 
 ## Not there yet
 - One conversation at a time. Another chat in between throws the first one's state out, and it is read again.
-- No pictures. Only `UD-Q2_K_XL` has been run. No other cards than the P100 on the real model.
+- No pictures. Only `UD-Q2_K_XL` (V4) and `IQ1_M` (V4.1) have been run. No other cards than the P100 on the real models. V4.1 writes without drafts of its own.
 - Right after a long prompt writing starts ~10 % slower: its buffers took the place of 1,300 experts, which come back as they are used.
 
 ## Tests
 - `ref/ref_dump.cpp` (llama.cpp's logits) and `tools/cmp.cpp`: the table above. `tools/make_tiny.cpp`: a small synthetic model with every tensor type.
 - `serve/test_engine.py`: replies, going on, going back, right and wrong drafts, sampling, STOP. `serve/test_parts.py`: templates, tokens, tool calls.
 - `serve/test_http.py`: the server on the real model: arithmetic, a reply in another language, code that runs, a second turn, thinking, a tool call and its result,
-  streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on.
+  streaming, a client that leaves, a fact in 19,806 tokens (read at 913 tok/s). All passed on 23 Dec 2026 with the draft head on, and with V4.1 Flash.
 - `bench/mb_*.cu`, `bench/cpu_*.cpp`: the parts one by one, each with its build line or `-Isrc`.

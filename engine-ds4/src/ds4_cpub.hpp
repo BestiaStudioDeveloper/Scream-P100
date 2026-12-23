@@ -14,17 +14,17 @@
 namespace ds4 {
 
 struct BatchExpert {
-    const HalfFmt* f;
+    const HalfFmt* f[2];      // the halves' formats
     const uint8_t* half[2];   // card 0's and card 1's half
     const int* pick;          // its picks: token * 6 + place, rising
     int n;
 };
 struct BatchJob {
     std::vector<BatchExpert> e;
-    // the tokens' FFN inputs [t][4096] as step * (byte - 128), the steps [t][8], the picks' weights [t * 6 + place]
+    // the tokens' FFN inputs [t][EN] as step * (byte - 128), the steps [t][EN / 512], the picks' weights [t * 6 + place]
     const uint8_t* x = nullptr;
     const float *xs = nullptr, *w = nullptr;
-    // the sums, f16: y[row[t]][4096] for the tokens t with row[t] >= 0
+    // the sums, f16: y[row[t]][EN] for the tokens t with row[t] >= 0
     const int* row = nullptr;
     int nrow = 0;
     uint16_t* y = nullptr;
@@ -44,17 +44,17 @@ public:
     void use(int n) { use_ = std::max(1, std::min(n, (int) th_.size())); }   // so many threads take tasks
     int threads() const { return use_; }
 private:
-    static constexpr int RING = 8, GU = 4, DN = 16;   // tasks of 512 hidden units (gate and up) and of 256 rows (down)
+    static constexpr int RING = 8, GU = EN == 4096 ? 4 : 6, DN = EN / 256;   // tasks of 512 (V4.1: 384) hidden units (gate and up) and of 256 rows (down)
     struct Slot {
         BatchJob j;
-        std::vector<uint8_t> h8_;                     // the hidden units as bytes [pick][2048], then their steps [pick][4]
+        std::vector<uint8_t> h8_;                     // the hidden units as bytes [pick][2 EH], then their steps [pick][GU]
         uint8_t* h8 = nullptr;
         float* hs = nullptr;
         std::vector<size_t> at;                       // [expert] its first pick
         std::unique_ptr<std::atomic<int>[]> left;     // gate / up tasks an expert still has
         size_t nleft = 0;
-        std::vector<int> task;                        // expert * 32 + task (0-3 gate / up, 4-19 down)
-        std::vector<uint8_t> seen;                    // [row][16]: written before
+        std::vector<int> task;                        // expert * 32 + task (gate / up, then down)
+        std::vector<uint8_t> seen;                    // [row][DN]: written before
         std::atomic<int> lock[DN];
         alignas(64) std::atomic<int> next{0};
         alignas(64) std::atomic<int> left_all{0};

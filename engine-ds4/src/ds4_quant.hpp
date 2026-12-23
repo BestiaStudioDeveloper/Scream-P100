@@ -10,6 +10,9 @@
 //   MXFP4    nibbles [rows][8 sb][16 B] | exponents [rows][8 sb]
 // with sb = columns / 256.
 #pragma once
+#ifdef DS41
+#include "ds41_tables.h"
+#endif
 #include "ds4_tables.h"
 #include "gguf_min.hpp"
 
@@ -23,6 +26,11 @@
 
 namespace ds4 {
 using q4e::GTensor;
+#ifdef DS41
+constexpr int EN = 5120, EH = 1152;   // an expert's width, a card's half of its hidden units
+#else
+constexpr int EN = 4096, EH = 1024;
+#endif
 
 inline float h2f(uint16_t h) {
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 1023;
@@ -135,6 +143,110 @@ inline void q8_block(const float* x, int8_t* q, uint16_t* s) {
     for (int i = 0; i < 32; ++i) q[i] = (int8_t) std::lround(x[i] * id);
 }
 
+#ifdef DS41
+// ------------------------------------------------------------------ expert halves of V4.1: 1152 of the 2304 hidden units a card, so down's rows are cut inside a
+// superblock of 256 columns. A row is units of 32 columns; every field of a matrix lies apart, its superblocks' f16 steps last:
+//   IQ1_S    code 4 B | 4 x 3 high bits, the scale (12-14), the shift's sign (15): u16
+//   IQ1_M    code 4 B | a nibble a code: 3 high bits, the shift's sign: u16 | two scales of 3 bits: u8
+//   IQ2_XXS  code 4 B | 4 x 7 signs, the scale: u32
+//   IQ2_XS   4 codes of 9 bits with 7 signs: 8 B | two scales of 4 bits: u8
+//   IQ2_S    code 4 B | 4 x 8 signs: u32 | 4 x 2 high bits, two scales of 4 bits: u16
+struct MatFmt {
+    uint32_t type = 0;
+    int rows = 0, un = 0, dn = 0, uo = 0;   // units a row, steps a row, the first unit's place in its superblock
+    size_t code = 0, aux = 0, aux2 = 0, d = 0, end = 0;
+    static size_t code_b(uint32_t t) { return t == q4e::G_IQ2_XS ? 8 : 4; }
+    static size_t aux_b(uint32_t t) { return t == q4e::G_IQ1_S || t == q4e::G_IQ1_M ? 2 : t == q4e::G_IQ2_XS ? 0 : 4; }
+    static size_t aux2_b(uint32_t t) { return t == q4e::G_IQ1_M || t == q4e::G_IQ2_XS ? 1 : t == q4e::G_IQ2_S ? 2 : 0; }
+    void place(uint32_t t, int r, int cols, size_t at, int c0 = 0) {   // c0: its first column in the file's row
+        if (t != q4e::G_IQ1_S && t != q4e::G_IQ1_M && t != q4e::G_IQ2_XXS && t != q4e::G_IQ2_XS && t != q4e::G_IQ2_S)
+            throw std::runtime_error("ds4: expert tensors of type " + std::to_string(t) + " are not supported");
+        type = t, rows = r, un = cols / 32, uo = c0 / 32 & 7, dn = (uo + un + 7) / 8;
+        const size_t n = (size_t) r * un;
+        auto up = [](size_t x) { return (x + 15) / 16 * 16; };
+        code = at, aux = up(code + n * code_b(t)), aux2 = up(aux + n * aux_b(t)), d = up(aux2 + n * aux2_b(t)), end = d + (size_t) r * dn * 2;
+    }
+};
+struct HalfFmt {
+    MatFmt gate, up, down;
+    size_t bytes = 0;
+};
+// rows [r0, r0 + f.rows) from column c0 on of an expert's matrix (src: its first row, src_cols wide) into a half
+inline void pack_mat(const MatFmt& f, const uint8_t* src, int src_cols, int r0, int c0, uint8_t* half) {
+    const size_t bb = (size_t) q4e::gtype_info(f.type).bytes, row_b = (size_t) (src_cols / 256) * bb, cb = MatFmt::code_b(f.type);
+    const int g0 = c0 / 32;
+    for (int r = 0; r < f.rows; ++r) {
+        const uint8_t* row = src + (size_t) (r0 + r) * row_b;
+        for (int i = 0; i < f.dn; ++i) {
+            const uint8_t* s = row + (size_t) (g0 / 8 + i) * bb;
+            uint8_t* o = half + f.d + ((size_t) r * f.dn + i) * 2;
+            if (f.type != q4e::G_IQ1_M) { std::memcpy(o, s, 2); continue; }
+            uint16_t sc[4];
+            std::memcpy(sc, s + 48, 8);
+            const uint16_t d = (uint16_t) ((sc[0] >> 12) | ((sc[1] >> 8) & 0x00f0) | ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000));
+            std::memcpy(o, &d, 2);
+        }
+        for (int u = 0; u < f.un; ++u) {
+            const int j = (g0 + u) & 7;
+            const uint8_t* s = row + (size_t) ((g0 + u) / 8) * bb;
+            const size_t k = (size_t) r * f.un + u;
+            uint8_t *code = half + f.code + k * cb, *aux = half + f.aux + k * MatFmt::aux_b(f.type), *aux2 = half + f.aux2 + k * MatFmt::aux2_b(f.type);
+            switch (f.type) {
+                case q4e::G_IQ1_S: std::memcpy(code, s + 2 + 4 * j, 4), std::memcpy(aux, s + 34 + 2 * j, 2); break;
+                case q4e::G_IQ1_M: {
+                    uint16_t sc;
+                    std::memcpy(code, s + 4 * j, 4), std::memcpy(aux, s + 32 + 2 * j, 2), std::memcpy(&sc, s + 48 + j / 2 * 2, 2);
+                    *aux2 = (uint8_t) ((sc >> (6 * (j & 1))) & 63);
+                    break;
+                }
+                case q4e::G_IQ2_XXS: std::memcpy(code, s + 2 + 8 * j, 4), std::memcpy(aux, s + 6 + 8 * j, 4); break;
+                case q4e::G_IQ2_XS: std::memcpy(code, s + 2 + 8 * j, 8), *aux2 = s[66 + j]; break;
+                default: std::memcpy(code, s + 2 + 4 * j, 4), std::memcpy(aux, s + 34 + 4 * j, 4), aux2[0] = s[66 + j], aux2[1] = s[74 + j];
+            }
+        }
+    }
+}
+// a packed row as floats (tests, the CPU's products): 32 un values
+inline void unpack_row(const MatFmt& f, const uint8_t* half, int r, float* y) {
+    static const float m2[3] = {8, 25, 43};
+    for (int u = 0; u < f.un; ++u) {
+        const size_t k = (size_t) r * f.un + u;
+        const uint8_t *code = half + f.code + k * MatFmt::code_b(f.type), *aux = half + f.aux + k * MatFmt::aux_b(f.type), *a2 = half + f.aux2 + k * MatFmt::aux2_b(f.type);
+        uint16_t h, a16 = 0;
+        uint32_t a32 = 0;
+        std::memcpy(&h, half + f.d + ((size_t) r * f.dn + (u + f.uo) / 8) * 2, 2);
+        const float d = h2f(h);
+        if (MatFmt::aux_b(f.type) == 2) std::memcpy(&a16, aux, 2);
+        if (MatFmt::aux_b(f.type) == 4) std::memcpy(&a32, aux, 4);
+        for (int l = 0; l < 4; ++l, y += 8) {
+            if (f.type == q4e::G_IQ1_S || f.type == q4e::G_IQ1_M) {
+                const bool s = f.type == q4e::G_IQ1_S;
+                const int c = code[l] | (s ? (a16 >> (3 * l) & 7) << 8 : (a16 >> (4 * l) & 7) << 8), sc = s ? a16 >> 12 & 7 : *a2 >> (3 * (l / 2)) & 7;
+                const bool neg = s ? a16 >> 15 : a16 >> (4 * l + 3) & 1;
+                for (int i = 0; i < 8; ++i) y[i] = d * (float) (2 * sc + 1) * ((float) (iq1_code[c] >> (2 * i) & 3) - 1.f + (neg ? -0.125f : 0.125f));
+                continue;
+            }
+            uint32_t s8;
+            int sc;
+            float m[8];
+            if (f.type == q4e::G_IQ2_XS) {
+                uint16_t c;
+                std::memcpy(&c, code + 2 * l, 2);
+                s8 = c >> 9, s8 |= (uint32_t) (__builtin_popcount(s8) & 1) << 7, sc = *a2 >> (4 * (l / 2)) & 15;
+                for (int i = 0; i < 8; ++i) m[i] = (float) ((iq2xs_grid[c & 511] >> (8 * i)) & 255);
+            } else if (f.type == q4e::G_IQ2_XXS) {
+                s8 = a32 >> (7 * l) & 127, s8 |= (uint32_t) (__builtin_popcount(s8) & 1) << 7, sc = (int) (a32 >> 28);
+                for (int i = 0; i < 8; ++i) m[i] = m2[iq2xxs_code[code[l]] >> (2 * i) & 3];
+            } else {
+                s8 = a32 >> (8 * l) & 255, sc = a2[1] >> (4 * (l / 2)) & 15;
+                const int c = code[l] | (a2[0] >> (2 * l) & 3) << 8;
+                for (int i = 0; i < 8; ++i) m[i] = m2[iq2s_code[c] >> (2 * i) & 3];
+            }
+            for (int i = 0; i < 8; ++i) y[i] = d * (0.5f + (float) sc) * 0.25f * m[i] * (s8 >> i & 1 ? -1.f : 1.f);
+        }
+    }
+}
+#else
 // ------------------------------------------------------------------ expert halves
 struct MatFmt {   // one matrix of a half: rows x cols (cols = 256 sb) of a type, its three fields' places
     uint32_t type = 0;
@@ -213,5 +325,6 @@ inline void unpack_row(const MatFmt& f, const uint8_t* half, int r, float* y) {
         }
     }
 }
+#endif
 
 }  // namespace ds4

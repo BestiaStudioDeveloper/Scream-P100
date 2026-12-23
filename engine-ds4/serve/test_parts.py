@@ -15,9 +15,10 @@ text = lambda ids: b"".join(S.token_bytes(i) for i in ids).decode("utf-8", "repl
 tools = [{"type": "function", "function": {"name": "weather", "description": "Weather in a town", "parameters": {"type": "object", "properties": {"town": {"type": "string"}, "days": {"type": "integer"}}}}}]
 msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"type": "text", "text": "Wie schön ist Zürich heute? 天气 🌧"}]}]
 p = S.render(msgs, None, "high")
-check("a prompt with thinking", p == S.BOS_TEXT + "Be brief.<｜User｜>Wie schön ist Zürich heute? 天气 🌧<｜Assistant｜><think>", repr(p))
+head = "<｜System｜>Reasoning Effort: 75 (range 1-100, the higher the value, the more thorough the reasoning)\n\n" if S.V41 else ""
+check("a prompt with thinking", p == S.BOS_TEXT + head + "Be brief.<｜User｜>Wie schön ist Zürich heute? 天气 🌧<｜Assistant｜><think>", repr(p))
 check("without thinking", S.render(msgs, None, "").endswith("<｜Assistant｜></think>"))
-check("maximum effort", "Absolute maximum" in S.render(msgs, None, "max"))
+check("maximum effort", ("Reasoning Effort: 100" if S.V41 else "Absolute maximum") in S.render(msgs, None, "max"))
 ids = S.TOK.ids(p, False)
 check("its tokens", ids[0] == 0 and ids[-1] == S.T_THINK and text(ids) == p, f"{len(ids)} tokens {ids[:6]} .. {ids[-3:]}")
 turn = msgs + [{"role": "assistant", "content": "Sehr schön.", "reasoning_content": "hm"}, {"role": "user", "content": "Und morgen?"}]

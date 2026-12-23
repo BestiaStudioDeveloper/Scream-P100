@@ -32,6 +32,10 @@ GTypeInfo gtype_info(uint32_t t) {
         case G_IQ4_NL: return {32, 18};
         case G_IQ2_XS: return {256, 74};   // DeepSeek V4 Flash UD-Q2_K_XL: gate / up experts
         case G_IQ3_XXS: return {256, 98};
+        case G_IQ1_S: return {256, 50};   // DeepSeek V4.1 Flash GSQ-RCO IQ1_M: its experts
+        case G_IQ1_M: return {256, 56};
+        case G_IQ2_XXS: return {256, 66};
+        case G_IQ2_S: return {256, 82};
         case G_NVFP4: return {64, 36};
         case G_MXFP4: return {32, 17};   // Mistral 5 Nano experts (18 Dec 2026)
     }

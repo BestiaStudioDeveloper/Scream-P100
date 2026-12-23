@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """ds4_server.py --port N [--host H] [--alias A] --model V4-00001-of-N.gguf [-c CTX] --engine ds4 --tok ds4_tok   (22 Dec 2026)
 
-An OpenAI-compatible HTTP server for DeepSeek V4 Flash on engine-ds4 (from engine-m5n's m5n_server.py), also answering what a
+An OpenAI-compatible HTTP server for DeepSeek V4 Flash and V4.1 Flash on engine-ds4 (from engine-m5n's m5n_server.py), also answering what a
 llama-server client asks: /health (503 while the engine loads), /props, /slots, /tokenize, /apply-template, /metrics, /v1/models and
 /v1/chat/completions with and without "stream".
 
 - The engine is `ds4 --serve --native MODEL --max-context CTX`, q4e's line protocol on its stdin / stdout: token ids only.
 - The prompt is the GGUF's own Jinja chat template (it writes the BOS itself), rendered sandboxed. Tokens come from ds4_tok (llama.cpp's
   tokenizer, the vocabulary only, a process that stays up); text back from the GGUF's vocabulary (GPT-2 byte level).
-- The reply: what comes before </think> streams as reasoning_content, the rest as content, a <DSML tool_calls> block as tool calls.
+- The reply: what comes before </think> streams as reasoning_content, the rest as content, a <DSML tool_calls> block (V4.1: <DSML calls>) as tool calls.
 - Effort: reasoning_effort or chat_template_kwargs (reasoning_effort, enable_thinking, thinking): none / off -> no thinking, low .. high
   -> thinking, xhigh / max -> the template's maximum; none given: DS4_EFFORT (high).
 - Drafts: DS4_MTP=mtp.gguf (the model's draft head) with DS4_SPEC=1 draft a window, DS4_LOOKUP=3 for drafts from the conversation itself; the
@@ -46,7 +46,7 @@ def ctx_arg(s):
 ap = argparse.ArgumentParser()
 ap.add_argument("--port", type=int, required=True)
 ap.add_argument("--host", default="127.0.0.1")
-ap.add_argument("--alias", default="deepseek-v4-flash")
+ap.add_argument("--alias", default="", help="the model's name for clients (none given: deepseek-v4-flash or deepseek-v4.1-flash)")
 ap.add_argument("--model", required=True)
 ap.add_argument("-c", "--ctx", type=ctx_arg, default=65536, help="64k (default), 128k, .. or a count of positions")
 ap.add_argument("--engine", required=True, help="engine-ds4's ds4")
@@ -106,6 +106,8 @@ TOKS = _kv["tokenizer.ggml.tokens"]
 TYPES = _kv.get("tokenizer.ggml.token_type") or [1] * len(TOKS)
 TEMPLATE = _kv["tokenizer.chat_template"]
 EOS = _kv.get("tokenizer.ggml.eos_token_id", 1)
+V41 = "\uff5c calls>" in TEMPLATE     # V4.1 writes its tool calls with other markers than V4
+A.alias = A.alias or ("deepseek-v4.1-flash" if V41 else "deepseek-v4-flash")
 BOS_TEXT = TOKS[_kv.get("tokenizer.ggml.bos_token_id", 0)]
 del _kv
 T_THINK, T_THINK_END = TOKS.index("<think>"), TOKS.index("</think>")
@@ -155,7 +157,7 @@ def _text(c):
             raise ValueError("this model takes no pictures")
         elif p.get("type") != "thinking":
             out.append(p.get("text") or "")
-    return "\n".join(out)
+    return ("\n\n" if V41 else "\n").join(out)
 
 
 def clean_messages(messages):
@@ -176,9 +178,11 @@ def clean_messages(messages):
                         args = json.loads(args)
                     except ValueError:
                         args = {"arguments": args}
-                calls.append({"type": "function", "function": {"name": fn.get("name") or "", "arguments": args if isinstance(args, dict) else {"arguments": args}}})
+                calls.append({"id": (tc or {}).get("id") or "", "type": "function", "function": {"name": fn.get("name") or "", "arguments": args if isinstance(args, dict) else {"arguments": args}}})
             if calls:
                 x["tool_calls"] = calls
+        if role == "tool":
+            x["tool_call_id"] = m.get("tool_call_id") or ""   # (the template puts the results in the calls' order)
         out.append(x)
     if not out:
         raise ValueError("no messages")
@@ -323,9 +327,10 @@ def gen_line(ids, mx, body):
 
 # ------------------------------------------------------------------ the reply: reasoning, content, tool calls
 D = "\uff5cDSML\uff5c"
-CALLS, CALLS_END = f"<{D}tool_calls>", f"</{D}tool_calls>"
-RE_INVOKE = re.compile(f'<{D}invoke name="(.*?)">(.*?)</{D}invoke>', re.S)   # a call cut off by the length limit is dropped
-RE_PARAM = re.compile(f'<{D}parameter name="(.*?)" string="(true|false)">(.*?)</{D}parameter>', re.S)
+CALLS, CALLS_END = (f"<{D} calls>", f"</{D} calls>") if V41 else (f"<{D}tool_calls>", f"</{D}tool_calls>")
+I_ = " " if V41 else ""
+RE_INVOKE = re.compile(f'<{D}{I_}invoke name="(.*?)">(.*?)</{D}{I_}invoke>', re.S)   # a call cut off by the length limit is dropped
+RE_PARAM = re.compile(f'<{D}{I_}parameter name="(.*?)" string="(true|false)">(.*?)</{D}{I_}parameter>', re.S)
 
 
 def parse_calls(text):

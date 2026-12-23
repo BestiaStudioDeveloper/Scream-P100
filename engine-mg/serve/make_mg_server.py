@@ -60,7 +60,7 @@ sub('''ap.add_argument("--mmproj", default="", help="the model's vision projecto
 ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")''',
     '''ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on a third GPU (CUDA device 2))")
 ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
-ap.add_argument("--vis-gpu", action="store_true", default=bool(os.environ.get("MG_VIS_GPU")),
+ap.add_argument("--vis-gpu", action="store_true", default=os.environ.get("MG_VIS_GPU", "").lower() in ("1", "true", "yes", "on"),
                 help="encode pictures on a third GPU (CUDA device 2) with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")''')
 sub("the CPU encode takes about 60 ms a row", "the CPU encode takes about 112 ms a row")
 

@@ -58,10 +58,10 @@ sub('help="engine-m5n\'s m5n"', 'help="engine-mg\'s mg"')
 # pictures (22 Dec, live-verified): m5n_server's Vis is Glimmer's mg_vis; the engine reads the rows as GENI
 sub('''ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded on the CPU by m5n_vis")
 ap.add_argument("--vis", default="", help="m5n_vis (default: beside --tok)")''',
-    '''ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on GPU 2)")
+    '''ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on a third GPU (CUDA device 2))")
 ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
 ap.add_argument("--vis-gpu", action="store_true", default=bool(os.environ.get("MG_VIS_GPU")),
-                help="encode pictures on GPU 2 with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")''')
+                help="encode pictures on a third GPU (CUDA device 2) with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")''')
 sub("the CPU encode takes about 60 ms a row", "the CPU encode takes about 112 ms a row")
 
 # constants
@@ -141,7 +141,7 @@ def _img_source(p):''')
 sub('''    """m5n_vis (the picture encoder on the CPU), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
     sends the same picture again: no second encode)."""''',
     '''    """mg_vis (the picture encoder), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
-    sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on GPU 2."""''')
+    sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on a third GPU (CUDA device 2)."""''')
 sub('self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(A.tok)), "m5n_vis")',
     'self.exe = A.vis or os.path.join(os.path.dirname(os.path.abspath(__file__)),\n                                         "mg_vis-gpu" if A.vis_gpu else "mg_vis")')
 sub('''                self.p = subprocess.Popen([self.exe, "--model", A.model, "--mmproj", A.mmproj, "--threads", str(A.vis_threads),

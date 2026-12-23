@@ -53,10 +53,10 @@ ap.add_argument("-c", "--ctx", type=int, default=262144)
 ap.add_argument("--engine", required=True, help="engine-mg's mg")
 ap.add_argument("--tok", required=True, help="m5n_tok (the tokenizer that stays up)")
 ap.add_argument("--drafter", default=os.environ.get("MG_DRAFTER", ""), help="the model's DFlash 2 drafter (GGUF): drafts checked in windows, the replies stay the same")
-ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on GPU 2)")
+ap.add_argument("--mmproj", default="", help="the model's vision projector (mmproj GGUF): pictures, encoded by mg_vis (CPU by default; --vis-gpu puts the projector on a third GPU (CUDA device 2))")
 ap.add_argument("--vis", default="", help="mg_vis (default: beside this server; mg_vis-gpu with --vis-gpu)")
 ap.add_argument("--vis-gpu", action="store_true", default=bool(os.environ.get("MG_VIS_GPU")),
-                help="encode pictures on GPU 2 with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")
+                help="encode pictures on a third GPU (CUDA device 2) with mg_vis-gpu (CUDA sm_60 build, CUDA_VISIBLE_DEVICES=2); default: CPU mg_vis")
 ap.add_argument("--vis-threads", type=int, default=int(os.environ.get("MG_VIS_THREADS", "14")))
 ap.add_argument("--vis-max-tokens", type=int, default=int(os.environ.get("MG_VIS_MAX_TOKENS", "1024")),
                 help="a picture's most encoder rows (a bigger one is scaled down: the CPU encode takes about 112 ms a row)")
@@ -291,7 +291,7 @@ def take_images(messages):
 
 class Vis:
     """mg_vis (the picture encoder), kept up; a picture's rows cached by its bytes' hash (a conversation's next turn
-    sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on GPU 2."""
+    sends the same picture again: no second encode). CPU mg_vis by default; --vis-gpu uses mg_vis-gpu on a third GPU (CUDA device 2)."""
 
     def __init__(self):
         self.lock = threading.Lock()

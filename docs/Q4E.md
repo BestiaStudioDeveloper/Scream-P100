@@ -500,6 +500,7 @@ profile written by hand has to name them itself (`Q4E_PF_HCSPLIT` alone is 9 % o
 | `Q4E_PF_GDNSIDE=2` | 0 (off) | 2 | the read's GDN recurrence on a stream of its own, beside the next half's work (+0.6 %) |
 | `Q4E_SELR=2` | 0 (off) | 2 | QSA's one-block selection reads a token's scores once (`1`); `2` also selects in three radix passes of 12, 12 and 8 bits into one histogram (`k_idx_selq`: 40 → 23 µs a layer at 36k) |
 | `Q4E_PF_QSA2=1` | 0 (`k_pf_qsap`) | 1 | (16 Dec) the read's QSA attention as `k_pf_qsa2`: 64 threads a block, q in registers, whole K / V rows through shared memory as f32, the parts of `k_pf_qsa` bit for bit (P100 at ~36k: 4.78 µs a token against `k_pf_qsap`'s 7.10; the 36k read −2.0 %, 137k −1.7 %) |
+| `Q4E_PF_G3=0` | 7 (on) | – | (23 Dec, P100 only) the read's products as before, through `k_gemm`. Bits: 1 the dense Q8_0 matrices, 2 the mixers' up, 4 the experts through `k_gemm3` ([below](#a-faster-product-for-reading-23-dec-2026)) |
 | `Q4E_PF_CHUNK=4096` | 4096 / 3072 / 2048 by the free memory, 2048 with extra slots | one-chat config only | the read's chunk. Since 22 Dec a reader of 4096 takes less memory than one of 2048 did ([below](#sampled-replies-and-a-smaller-reader-22-dec-2026)): worth trying with extra slots too |
 
 On by default in the engine since 8 Dec (`Q4E_OFF=name` turns one off; `Q4E_ON=name` turns on the ones not listed here):
@@ -616,6 +617,36 @@ for the split engine, [QWEN4-35B.md](QWEN4-35B.md#a-dflash-2-drafter-beside-the-
 Q8_0 GGUF named there). Its FFN is split between the cards (233 MB a card) and a block of up to 7 drafts takes ~2.5 ms. The replies
 stay the same, but this engine's MTP rounds are already cheap: code at temperature 0 to 0.3 is written 3-4 % faster, everything else
 1-3 % slower. It is here for whoever wants to take it further; `Q4E_D2_STATS=1` prints a reply's blocks.
+
+### A faster product for reading (23 Dec 2026)
+
+At 125 W a P100 reads at the speed its power limit allows, so what counts is products a joule. `k_gemm3` (`src/q4e_g3.cuh`,
+brought back from [engine-mg](../engine-mg/README.md), where it had come from this engine's `k_gemm`) does the read's f16
+products with fewer instructions around them:
+
+- **Short decoders.** A quantized value stays where it is in its byte: read as an f16 it is a tiny number (a subnormal), and
+  one fused multiply-add with a larger scale makes the weight. Every matrix is checked against the decoders' range while it
+  loads; one that does not fit keeps `k_gemm` (Q3_K and IQ types always do).
+- **Bigger tiles for the big matrices.** 128 rows x 128 tokens a block instead of 64 x 64: half the memory reads a product.
+  Only where a matrix gives every SM three tiles or more; 64 big tiles on 56 SMs leave the card half idle.
+- **Register banks.** `build.sh` runs engine-mg's `tools/sassfix.py` on this kernel after ptxas (the same instructions, other
+  register numbers, read back and compared): +2.5 %. `Q4E_SASSFIX=0` builds without it.
+- The sparse attention's and the block scores' operands now lie in different register banks: 3 % off that kernel, the same bits.
+
+125 W a card, chunks of 4096, one chat:
+
+| Prompt | Before | **Now** |
+|---|---:|---:|
+| 3,999 tokens | 1,904 tok/s | **2,105** |
+| 8,200 tokens | 1,876 | **2,045** |
+| 36,391 tokens | 1,985 | **2,119** |
+| 137,446 tokens | 1,864 | **2,040** |
+| 102,686 tokens, through the server, three slots at 768k | 1,871 | **2,011** |
+
+The sums' last bits change, the quality does not. Against the exact read in windows (`Q4E_PF=0`), 64 pieces of 700 tokens: KL
+median 0.0013 (before 0.0030), mean 0.0066 (0.0076), the same most likely token in 62 of 64 (63). All 120 codes hidden in two
+documents of 103k and 112k tokens came back, as before. Chunks of 2048 and 4096 give the same bits at 13 lengths from 33 to
+137,446 tokens. `Q4E_PF_G3=0` gives the old bits.
 
 ## Parked conversations
 

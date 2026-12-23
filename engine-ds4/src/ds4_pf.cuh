@@ -556,7 +556,7 @@ __global__ void __launch_bounds__(128) k_x8(const float* __restrict__ x, uint8_t
     __syncthreads();
     const float st = m[0] > 0.f ? m[0] / 127.f : 1.f, q = 1.f / st;
     ((uchar4*) (o + (size_t) t * N + b * 512))[id] = make_uchar4(__float2int_rn(v.x * q) + 128, __float2int_rn(v.y * q) + 128, __float2int_rn(v.z * q) + 128, __float2int_rn(v.w * q) + 128);
-    if (!id) step[t * 8 + b] = st;
+    if (!id) step[t * (N / 512) + b] = st;
 }
 
 // k_idx_score for a chunk, in f16 pairs: score[t][b] = sum_h w[t][h] relu(q[t][h] . k[b]) / sqrt(128 * 64). A block: a token's 64 heads x 64 keys at a

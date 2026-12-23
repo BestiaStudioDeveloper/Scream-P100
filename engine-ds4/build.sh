@@ -3,7 +3,8 @@
 # Guarded like m5n's: no build under 12 GiB free RAM, and nvcc stops when MemAvailable falls under 6 GiB.
 set -u
 D=$(cd "$(dirname "$0")" && pwd)
-[ "${MODEL:-v4}" = v41 ] && { M=-DDS41; B=ds41; CPUS="ds41_cpu"; } || { M=; B=ds4; CPUS="ds4_cpu ds4_cpub"; }
+[ "${MODEL:-v4}" = v41 ] && { M=-DDS41; B=ds41; } || { M=; B=ds4; }
+CPUS="ds4_cpu ds4_cpub"
 OUT=${1:-$D/$B}
 ARCH=${ARCH:-sm_60}
 avail() { awk '/^MemAvailable:/{print int($2/1048576)}' /proc/meminfo; }

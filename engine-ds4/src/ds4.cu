@@ -824,7 +824,13 @@ struct Engine {
             f.down.place(g.t(bn(il, "ffn_down_exps.weight")).type, N, FEC, (f.up.end + 255) / 256 * 256);
             f.bytes = (f.down.end + 255) / 256 * 256;
             if (f.gate.type != f.up.type) throw std::runtime_error("ds4: gate and up experts of two types");
-            for (Card& K : cards) K.L[(size_t) il].fmt = f;
+            for (Card& K : cards) {
+                K.L[(size_t) il].fmt = f;
+#ifdef DS41
+                K.L[(size_t) il].fmt.down.place(f.down.type, N, FEC, f.down.code, FEC * K.c);   // (card 1's half begins inside a superblock)
+                if (K.L[(size_t) il].fmt.down.end != f.down.end) throw std::runtime_error("ds4: the cards' halves differ in size");
+#endif
+            }
             hbytes += f.bytes * NE;
             if (il < NM) ++sizes[f.bytes];
         }
@@ -1061,8 +1067,8 @@ struct Engine {
         if (nm) cache.init(cache.pools[2], mb, nm);
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
-        if (!V41 && nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
-        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : 2.2f / (float) std::max(1, nt);
+        if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
+        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 4.2f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
                      "ds4: %d layers, %d experts, vocabulary %d, context %d%s; dense %.1f s, experts %.1f GB x 2 in %.1f s; %d + %d slots a card "
@@ -1361,7 +1367,7 @@ struct Engine {
             const size_t n = (size_t) (phn = std::min(P.TC, spec_min));
             phx = (float*) mapped(n * N * 4), phy = (float*) mapped(n * N * 4), phw = (float*) mapped(n * TK * 4);
         }
-        if (P.TC && !V41 && !cpub && pf_share > 0 && CpuBatch::supported()) {
+        if (P.TC && !cpub && pf_share > 0 && CpuBatch::supported()) {
             const int nt = env_i("DS4_PF_THREADS", env_i("DS4_CPU_THREADS", 1) ? (int) std::thread::hardware_concurrency() / 2 : 0);
             if (nt > 0) cpub.reset(new CpuBatch(std::max(nt, (int) std::thread::hardware_concurrency() / 2))), cpub->use(nt);
         }
@@ -1425,7 +1431,7 @@ struct Engine {
         if (cpub && !K.c)
             for (Share& S : share) {
                 const size_t n = (size_t) std::min(P.TC, std::max(JOB, P.TC / 2) + 2304);   // (a job ends with a slice: DS4_PF_TA up to 2048)
-                S.x = (uint8_t*) mapped(n * N), S.xs = (float*) mapped(n * 8 * 4), S.w = (float*) mapped(n * TK * 4), S.y = (uint16_t*) mapped(n * N * 2), S.row = (int*) mapped(n * 4);
+                S.x = (uint8_t*) mapped(n * N), S.xs = (float*) mapped(n * XB * 4), S.w = (float*) mapped(n * TK * 4), S.y = (uint16_t*) mapped(n * N * 2), S.row = (int*) mapped(n * 4);
             }
         for (Share& S : share) CK(cudaEventCreateWithFlags(&S.ev_u[K.c], cudaEventDisableTiming));
         for (int i = 0; i < NSB; ++i)
@@ -1437,7 +1443,7 @@ struct Engine {
         P.x16 = (__half*) get(std::max(T, A * OGC) * N * 2);
         P.w32 = (float*) get((size_t) NE * N * 4), P.fn = (float*) get(V41 ? 4 : (size_t) NMIX * HC * N * 4), P.ffn = (float*) get(V41 ? 4 : (size_t) NMIX * HC * N * 4);
         if (cpub) {
-            P.x8 = (uint8_t*) get(T * N), P.x8s = (float*) get(T * 8 * 4), P.yr = (int*) get((T + 4) * 4);
+            P.x8 = (uint8_t*) get(T * N), P.x8s = (float*) get(T * XB * 4), P.yr = (int*) get((T + 4) * 4);
             P.yd = (__half*) get((T < (size_t) std::max(1024, split_min) ? T : std::max((size_t) 1024, T / 2 + 64 * (T / (size_t) P.TA + 2))) * N * 2);
         }
         P.xs = (float*) get(std::max(T, A * OGC) * 4), P.qh = (__half*) get(T * QR * 2), P.qs = (float*) get(T * 4), P.ih = (__half*) get((size_t) P.TI * IH * ID * 2), P.is16 = (float*) get((size_t) P.TI * 4), P.emb = (float*) get(T * N * 4), P.fix = (uint8_t*) get(T * TK);
@@ -1737,9 +1743,9 @@ struct Engine {
     }
     // The CPU's share of a long chunk's experts (CpuBatch): the slices of about JOB tokens are a job. A job gets the experts with the most picks among its
     // tokens, whole, until it has its part of the work; it starts when its picks are on the host and must be done when the streams of its first slice are joined
-    static constexpr int JOB = 4096, SHN = 4;
+    static constexpr int JOB = 4096, SHN = 4, XB = N / 512;
     struct Share {
-        uint8_t* x = nullptr;         // [t][4096], page-locked, as the others
+        uint8_t* x = nullptr;         // [t][N], page-locked, as the others
         float *xs = nullptr, *w = nullptr;
         uint16_t* y = nullptr;        // f16
         int* row = nullptr;
@@ -1748,7 +1754,7 @@ struct Engine {
         long id = -1;                 // the running job's number
     } share[SHN];
     std::unique_ptr<CpuBatch> cpub;
-    float pf_share = std::getenv("DS4_PF_SHARE") ? (float) std::atof(std::getenv("DS4_PF_SHARE")) : 0.36f;   // the CPU's part of the picks (0: none)
+    float pf_share = std::getenv("DS4_PF_SHARE") ? (float) std::atof(std::getenv("DS4_PF_SHARE")) : V41 ? 0.4f : 0.36f;   // the CPU's part of the picks (0: none)
     int fetchers = env_i("DS4_PF_FETCH", 16); // the CPU's sums come by a kernel of so many blocks (0: by the copy engine)
     float cpub_ms = 0.010f;                   // a pick's time on the CPU in a short chunk, ms (pcie_ms: a half's copy)
     static constexpr float UNPACK = 32;    // an expert's weights cost the CPU as much as this many picks
@@ -1779,10 +1785,10 @@ struct Engine {
         await(K, S);
         if (n) {
         CK(cudaStreamWaitEvent(K.s, P.ev_x[k], 0));   // the last layer's bytes have left
-        k_x8<<<dim3(8, n), 128, 0, K.s>>>(K.x + a * N, P.x8 + a * N, P.x8s + a * 8);
+        k_x8<<<dim3(XB, n), 128, 0, K.s>>>(K.x + a * N, P.x8 + a * N, P.x8s + a * XB);
         after(K, P.dn);
         CK(cudaMemcpyAsync(S.w + j * TK, K.wsel + a * TK, (size_t) n * TK * 4, cudaMemcpyDeviceToHost, P.dn));
-        CK(cudaMemcpyAsync(S.xs + j * 8, P.x8s + a * 8, (size_t) n * 8 * 4, cudaMemcpyDeviceToHost, P.dn));
+        CK(cudaMemcpyAsync(S.xs + j * XB, P.x8s + a * XB, (size_t) n * XB * 4, cudaMemcpyDeviceToHost, P.dn));
         CK(cudaMemcpyAsync(S.x + j * N, P.x8 + a * N, (size_t) n * N, cudaMemcpyDeviceToHost, P.dn));
         }
         if (i + 1 == jobs_[(size_t) k].i1) CK(cudaEventRecord(P.ev_x[k], P.dn));
@@ -1842,7 +1848,7 @@ struct Engine {
             S.before.push_back(nr);
         }
         BatchJob j;
-        for (int e : ex) j.e.push_back({&L.fmt, {cards[0].half(il, e), cards[1].half(il, e)}, S.pick.data() + at[(size_t) e], cnt[(size_t) e]});
+        for (int e : ex) j.e.push_back({{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, e), cards[1].half(il, e)}, S.pick.data() + at[(size_t) e], cnt[(size_t) e]});
         j.x = S.x, j.xs = S.xs, j.w = S.w, j.row = S.row, j.nrow = nr, j.y = S.y;
         for (int c = 0; c < (two ? NC : 1); ++c) ready(cards[c].pf.ev_x[k]);
         for (cudaEvent_t e : S.ev_u) ready(e);
@@ -2046,7 +2052,7 @@ struct Engine {
                 std::vector<CpuExpert> ce;
                 for (int i = i0; i < T * TK; ++i) {
                     const int e = P.hsel[i];
-                    if (!mine[(size_t) e]) ce.push_back({&L.fmt, {cards[0].half(il, e), cards[1].half(il, e)}, phx + (size_t) (i / TK) * N, 0.f, i / TK}), missed[(size_t) il * NE + e] += 1.f;
+                    if (!mine[(size_t) e]) ce.push_back({{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, e), cards[1].half(il, e)}, phx + (size_t) (i / TK) * N, 0.f, i / TK}), missed[(size_t) il * NE + e] += 1.f;
                 }
                 while (cudaEventQuery(P.ev_p) == cudaErrorNotReady) __builtin_ia32_pause();
                 size_t k = 0;
@@ -2829,7 +2835,7 @@ struct Engine {
         P.njobs = (int) P.jobs.size();
         for (int i = 0; i < T * TK; ++i)
             if (on_cpu[sel[i]]) {
-                ce[nc++] = CpuExpert{&L.fmt, {cards[0].half(il, sel[i]), cards[1].half(il, sel[i])}, xf.data() + (size_t) (i / TK) * N, hw[i], i / TK};
+                ce[nc++] = CpuExpert{{&cards[0].L[(size_t) il].fmt, &cards[1].L[(size_t) il].fmt}, {cards[0].half(il, sel[i]), cards[1].half(il, sel[i])}, xf.data() + (size_t) (i / TK) * N, hw[i], i / TK};
                 if (!(got >> (i / TK) & 1)) got |= 1u << (i / TK), take_x(hx + (size_t) (i / TK) * N, tag(il) & 0xffff, hxs[i / TK], xf.data() + (size_t) (i / TK) * N);
             }
         P.ncpu = nc, cache.cpu += nc;

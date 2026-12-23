@@ -1,5 +1,8 @@
 // ds4_cpub.cpp (23 Dec 2026): see ds4_cpub.hpp. Built with the same flags as ds4_cpu.cpp; without AVX-512 the same steps in plain code (tests only).
 #include "ds4_cpub.hpp"
+#ifdef DS41
+#include "ds41_cpu.hpp"
+#endif
 
 #include <immintrin.h>
 
@@ -8,15 +11,16 @@
 #include <cstdlib>
 namespace ds4 {
 namespace {
-constexpr int FEh = 1024, Nn = 4096, NR = 32, SB = 256, CB = 512;
-// 32 rows x 512 columns as int8: [column / 4][row][4], the rows' steps and -128 times their sums
+constexpr int FEh = EH, Nn = EN, NR = 32, SB = 256, CB = 512, HB = EN == 4096 ? 512 : 384;   // HB: the hidden units of a task, and the columns of down's packs
+// 32 rows x 512 (HB) columns as int8: [column / 4][row][4], the rows' steps and -128 times their sums
 struct Pack {
     alignas(64) int8_t q[CB / 4][NR][4];
-    alignas(64) int32_t a[12][NR];   // the kernel's sums: right behind q
+    alignas(64) int32_t a[12][NR];   // room for the kernel's sums: they come right behind the columns there are
     alignas(64) int32_t off[NR];
     alignas(64) float step[NR];
 };
 #ifdef __AVX512VNNI__
+#ifndef DS41
 struct Tables {
     alignas(64) uint64_t g2[512];
     alignas(64) uint32_t g3[256];
@@ -32,6 +36,7 @@ struct Tables {
     }
 };
 const Tables T;
+#endif
 inline float half1(uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h))); }
 inline int max_nibble(__m128i n) {   // of 16 bytes 0 .. 15
     const __m128i x = _mm_sub_epi8(_mm_set1_epi8(15), n);
@@ -42,7 +47,9 @@ inline __m512i scaled(__m512i mag, __mmask64 sg, __m512i mul) {
     const __m512i lo = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpacklo_epi8(mag, z), 2), mul), hi = _mm512_mulhrs_epi16(_mm512_slli_epi16(_mm512_unpackhi_epi8(mag, z), 2), mul);
     const __m512i v = _mm512_packs_epi16(lo, hi);
     return _mm512_mask_sub_epi8(v, sg, z, v);
-}// a superblock's largest scale and the step its values would have as int8
+}
+#ifndef DS41
+// a superblock's largest scale and the step its values would have as int8
 struct Block { int m; float step; };
 inline __m128i nibbles(const uint8_t* aux) {
     const __m128i n = _mm_loadl_epi64((const __m128i*) aux);
@@ -105,6 +112,7 @@ inline void vals_mx(const uint8_t* code, const uint8_t* aux, Block b, float k, _
     }
     for (int j = 0; j < 4; ++j) out[j] = _mm512_load_si512(o + 64 * j);
 }
+#endif
 // 16 rows of 16 dwords <-> 16 columns
 inline void transpose16(__m512i* r) {
     __m512i t[16];
@@ -121,7 +129,65 @@ inline void transpose16(__m512i* r) {
         r[i] = _mm512_shuffle_i32x4(t[i], t[i + 8], 0x88), r[i + 8] = _mm512_shuffle_i32x4(t[i], t[i + 8], 0xdd);
         r[i + 4] = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0x88), r[i + 12] = _mm512_shuffle_i32x4(t[i + 4], t[i + 12], 0xdd);
     }
-}// rows r0 .. r0 + 31 x columns 512 b .. 512 b + 511
+}
+#ifdef DS41
+// rows r0 .. r0 + 31 x columns C b .. C b + C - 1
+template <uint32_t TY, int C> void unpack_as(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
+    constexpr int NP = C / 64;   // pairs of units a row
+    constexpr float MX = iq1<TY>() ? 36.f : 43.f, KS = iq1<TY>() ? 0.25f : 1.f;
+    const __m512i one = _mm512_set1_epi8(1), lane = _mm512_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    for (int g = 0; g < NR / 16; ++g) {
+        __m512i v[16][NP];
+        for (int i = 0; i < 16; ++i) {
+            Row41 R(f, half, r0 + 16 * g + i, b * (C / 32));
+            const size_t ln = (size_t) (C / 32);
+            for (size_t o = 0; o < ln * R.cb; o += 64) _mm_prefetch((const char*) R.code + ln * R.cb + o, _MM_HINT_T0);
+            for (size_t o = 0; o < ln * R.ab; o += 64) _mm_prefetch((const char*) R.aux + ln * R.ab + o, _MM_HINT_T0);
+            if (!b && r0 + 16 * g + i + 64 < f.rows) {   // a row's first columns, two packs ahead
+                const size_t q = 64 * (size_t) f.un;
+                _mm_prefetch((const char*) (R.code + q * R.cb), _MM_HINT_T0), _mm_prefetch((const char*) (R.aux + q * R.ab), _MM_HINT_T0);
+                _mm_prefetch((const char*) (R.a2 + q * R.a2b), _MM_HINT_T0), _mm_prefetch((const char*) (R.d + 64 * (size_t) f.dn), _MM_HINT_T0);
+            }
+            __m512i mag[NP];
+            __mmask64 sg[NP];
+            __m128 k[NP], m = _mm_setzero_ps();
+            for (int j = 0; j < NP; ++j) {
+                __m128i sc;
+                pair41<TY, 4>(R.code + 2 * j * R.cb, R.aux + 2 * j * R.ab, R.a2 + 2 * j * R.a2b, mag[j], sg[j], sc);
+                k[j] = _mm_mul_ps(_mm_cvtepi32_ps(sc), _mm_set1_ps(R.step(j) * KS));
+                m = _mm_max_ps(m, _mm_andnot_ps(_mm_set1_ps(-0.f), k[j]));
+            }
+            m = _mm_max_ps(m, _mm_shuffle_ps(m, m, 0x4e)), m = _mm_max_ps(m, _mm_shuffle_ps(m, m, 0xb1));
+            const float most = _mm_cvtss_f32(m), st = most > 0 ? most * MX / 127.f : 1.f;
+            P.step[16 * g + i] = st;
+            const __m128 to = _mm_set1_ps(8192.f / st);
+            for (int j = 0; j < NP; ++j) {
+                const __m128i q = _mm_cvtps_epi32(_mm_mul_ps(k[j], to));   // (steps are positive in these files; a negative one would still be right)
+                const __m128i w = _mm_or_si128(_mm_slli_epi32(q, 16), _mm_and_si128(q, _mm_set1_epi32(0xffff)));
+                v[i][j] = scaled(mag[j], sg[j], _mm512_permutexvar_epi32(lane, _mm512_castsi128_si512(w)));
+            }
+        }
+        __m512i sum = _mm512_setzero_si512();
+        for (int k = 0; k < NP; ++k) {
+            __m512i t[16];
+            for (int i = 0; i < 16; ++i) t[i] = v[i][k];
+            transpose16(t);
+            for (int c = 0; c < 16; ++c) _mm512_store_si512(P.q[16 * k + c][16 * g], t[c]), sum = _mm512_dpbusd_epi32(sum, one, t[c]);
+        }
+        _mm512_store_si512(P.off + 16 * g, _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_slli_epi32(sum, 7)));
+    }
+}
+template <int C> void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
+    switch (f.type) {
+        case q4e::G_IQ1_S: return unpack_as<q4e::G_IQ1_S, C>(f, half, r0, b, P);
+        case q4e::G_IQ1_M: return unpack_as<q4e::G_IQ1_M, C>(f, half, r0, b, P);
+        case q4e::G_IQ2_XXS: return unpack_as<q4e::G_IQ2_XXS, C>(f, half, r0, b, P);
+        case q4e::G_IQ2_XS: return unpack_as<q4e::G_IQ2_XS, C>(f, half, r0, b, P);
+        default: return unpack_as<q4e::G_IQ2_S, C>(f, half, r0, b, P);
+    }
+}
+#else
+// rows r0 .. r0 + 31 x columns 512 b .. 512 b + 511
 template <uint32_t TY> void unpack_as(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
     const size_t cb = MatFmt::code_b(f.type), ab = MatFmt::aux_b(f.type);
     const uint8_t *code = half + f.code, *aux = half + f.aux;
@@ -159,11 +225,13 @@ template <uint32_t TY> void unpack_as(const MatFmt& f, const uint8_t* half, int 
         _mm512_store_si512(P.off + 16 * g, _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_slli_epi32(sum, 7)));
     }
 }
-void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
+template <int C> void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
+    static_assert(C == CB);
     if (f.type == q4e::G_IQ2_XS) unpack_as<q4e::G_IQ2_XS>(f, half, r0, b, P);
     else if (f.type == q4e::G_IQ3_XXS) unpack_as<q4e::G_IQ3_XXS>(f, half, r0, b, P);
     else unpack_as<0>(f, half, r0, b, P);
 }
+#endif
 // the 128 steps for J tokens' 512 bytes, side by side at x, into P.a. In assembly: the compiler keeps part of the 24 sums in memory, which costs more than
 // half of the speed. A step: 24 products (12 cycles), 14 loads, 40 micro-operations
 #define DS4_TOK(k, a, b) "vpbroadcastd " k "*512(%[x],%[i]),%%zmm4\n\tvpdpbusd %%zmm0,%%zmm4,%%zmm" a "\n\tvpdpbusd %%zmm1,%%zmm4,%%zmm" b "\n\t"
@@ -187,41 +255,43 @@ void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
 #define DS4_LOOP(Z, TOK, OUT)                                                                                                                                  \
     asm volatile(Z ".p2align 5\n1:\n\tvmovdqa64 (%[q]),%%zmm0\n\tvmovdqa64 64(%[q]),%%zmm1\n\t" TOK "add $128,%[q]\n\tadd $4,%[i]\n\tjnz 1b\n\t" OUT                   \
                  : [q] "+r"(q), [i] "+r"(i)                                                                                                                    \
-                 : [x] "r"(x + CB)                                                                                                                             \
+                 : [x] "r"(x + C)                                                                                                                             \
                  : "memory", "cc", "zmm0", "zmm1", "zmm4", "zmm8", "zmm9", "zmm10", "zmm11", "zmm12", "zmm13", "zmm14", "zmm15", "zmm16", "zmm17", "zmm18", "zmm19", \
                    "zmm20", "zmm21", "zmm22", "zmm23", "zmm24", "zmm25", "zmm26", "zmm27", "zmm28", "zmm29", "zmm30", "zmm31")
-template <int J> inline void kern(Pack& P, const uint8_t* x, const float* xs, float* y) {
+template <int C, int J> inline void kern(Pack& P, const uint8_t* x, const float* xs, float* y) {
     static_assert(offsetof(Pack, a) == sizeof(P.q));
     int8_t* q = P.q[0][0];
-    long i = -CB;
+    long i = -C;
     if constexpr (J == 12) DS4_LOOP(DS4_Z12, DS4_T12, DS4_O12);
     if constexpr (J == 8) DS4_LOOP(DS4_Z8, DS4_T8, DS4_O8);
     if constexpr (J == 4) DS4_LOOP(DS4_Z4, DS4_T4, DS4_O4);
     if constexpr (J == 2) DS4_LOOP(DS4_Z2, DS4_T2, DS4_O2);
     if constexpr (J == 1) DS4_LOOP(DS4_Z1, DS4_T1, DS4_O1);
+    const int32_t* a = (const int32_t*) q;   // (behind the last columns)
     const __m512i o0 = _mm512_load_si512(P.off), o1 = _mm512_load_si512(P.off + 16);
     const __m512 s0 = _mm512_load_ps(P.step), s1 = _mm512_load_ps(P.step + 16);
     for (int j = 0; j < J; ++j) {
         const __m512 k = _mm512_set1_ps(xs[j]);
         float* o = y + NR * j;
-        _mm512_store_ps(o, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(o0, _mm512_load_si512(P.a[j]))), _mm512_mul_ps(s0, k), _mm512_load_ps(o)));
-        _mm512_store_ps(o + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(o1, _mm512_load_si512(P.a[j] + 16))), _mm512_mul_ps(s1, k), _mm512_load_ps(o + 16)));
+        _mm512_store_ps(o, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(o0, _mm512_load_si512(a + NR * j))), _mm512_mul_ps(s0, k), _mm512_load_ps(o)));
+        _mm512_store_ps(o + 16, _mm512_fmadd_ps(_mm512_cvtepi32_ps(_mm512_add_epi32(o1, _mm512_load_si512(a + NR * j + 16))), _mm512_mul_ps(s1, k), _mm512_load_ps(o + 16)));
     }
 }
 // y[j][32] += the pack times n tokens' 512 bytes x[j], steps xs[j]
-void mul(Pack& P, const uint8_t* x, const float* xs, int n, float* y) {
+template <int C> void mul(Pack& P, const uint8_t* x, const float* xs, int n, float* y) {
     int j = 0;
-    auto go = [&](auto J) { for (; j + J() <= n; j += J()) kern<J()>(P, x + (size_t) j * CB, xs + j, y + (size_t) j * NR); };
+    auto go = [&](auto J) { for (; j + J() <= n; j += J()) kern<C, J()>(P, x + (size_t) j * CB, xs + j, y + (size_t) j * NR); };
     go(std::integral_constant<int, 12>()), go(std::integral_constant<int, 8>()), go(std::integral_constant<int, 4>()), go(std::integral_constant<int, 2>()), go(std::integral_constant<int, 1>());
 }
-inline void ahead(const uint8_t* x) { for (int i = 0; i < CB; i += 64) _mm_prefetch((const char*) x + i, _MM_HINT_T0); }
-inline void copy(uint8_t* o, const uint8_t* x) { for (int i = 0; i < CB; i += 64) _mm512_store_si512(o + i, _mm512_loadu_si512(x + i)); }
+template <int C> inline void ahead(const uint8_t* x) { for (int i = 0; i < C; i += 64) _mm_prefetch((const char*) x + i, _MM_HINT_T0); }
+template <int C> inline void copy(uint8_t* o, const uint8_t* x) { for (int i = 0; i < C; i += 64) _mm512_store_si512(o + i, _mm512_loadu_si512(x + i)); }
 inline __m512 sigmoid(__m512 x) {   // 1 / (1 + e^-x)
     const __m512 z = _mm512_mul_ps(_mm512_max_ps(x, _mm512_set1_ps(-87.f)), _mm512_set1_ps(-1.44269504f)), n = _mm512_roundscale_ps(z, 8), r = _mm512_mul_ps(_mm512_sub_ps(z, n), _mm512_set1_ps(0.693147181f));
     __m512 p = _mm512_set1_ps(1.f / 720);
     for (float c : {1.f / 120, 1.f / 24, 1.f / 6, 0.5f, 1.f, 1.f}) p = _mm512_fmadd_ps(p, r, _mm512_set1_ps(c));
     return _mm512_div_ps(_mm512_set1_ps(1.f), _mm512_add_ps(_mm512_set1_ps(1.f), _mm512_scalef_ps(p, n)));
-}// h = silu(min(g, 10)) * clamp(u, -10, 10) of 32 units, f16
+}
+// h = silu(min(g, 10)) * clamp(u, -10, 10) of 32 units, f16
 inline void swiglu(const float* g, const float* u, uint16_t* h) {
     const __m512 ten = _mm512_set1_ps(10.f);
     for (int i = 0; i < NR; i += 16) {
@@ -229,13 +299,13 @@ inline void swiglu(const float* g, const float* u, uint16_t* h) {
         _mm256_store_si256((__m256i*) (h + i), _mm512_cvtps_ph(_mm512_mul_ps(_mm512_mul_ps(a, sigmoid(a)), b), 0));
     }
 }
-// 512 values as step * (byte - 128)
+// HB values as step * (byte - 128)
 inline float bytes(const uint16_t* x, uint8_t* o) {
     __m512 m = _mm512_setzero_ps();
-    for (int i = 0; i < CB; i += 16) m = _mm512_max_ps(m, _mm512_abs_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i*) (x + i)))));
+    for (int i = 0; i < HB; i += 16) m = _mm512_max_ps(m, _mm512_abs_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i*) (x + i)))));
     const float mx = _mm512_reduce_max_ps(m), st = mx > 0 ? mx / 127.f : 1.f;
     const __m512 inv = _mm512_set1_ps(1.f / st);
-    for (int i = 0; i < CB; i += 16)
+    for (int i = 0; i < HB; i += 16)
         _mm_store_si128((__m128i*) (o + i), _mm512_cvtepi32_epi8(_mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_cvtph_ps(_mm256_load_si256((const __m256i*) (x + i))), inv)), _mm512_set1_epi32(128))));
     return st;
 }
@@ -247,27 +317,27 @@ inline void put(const float* v, float w, uint16_t* y, bool first) {
     }
 }
 #else
-void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
-    std::vector<float> w((size_t) f.sb * SB);
+template <int C> void unpack(const MatFmt& f, const uint8_t* half, int r0, int b, Pack& P) {
+    std::vector<float> w((size_t) Nn);
     for (int r = 0; r < NR; ++r) {
         unpack_row(f, half, r0 + r, w.data());
-        const float* v = w.data() + b * CB;
+        const float* v = w.data() + b * C;
         float m = 0;
-        for (int i = 0; i < CB; ++i) m = std::max(m, std::fabs(v[i]));
+        for (int i = 0; i < C; ++i) m = std::max(m, std::fabs(v[i]));
         P.step[r] = m > 0 ? m / 127.f : 1.f, P.off[r] = 0;
-        for (int i = 0; i < CB; ++i) P.q[i / 4][r][i & 3] = (int8_t) std::lrint(v[i] / P.step[r]), P.off[r] -= 128 * P.q[i / 4][r][i & 3];
+        for (int i = 0; i < C; ++i) P.q[i / 4][r][i & 3] = (int8_t) std::lrint(v[i] / P.step[r]), P.off[r] -= 128 * P.q[i / 4][r][i & 3];
     }
 }
-void mul(Pack& P, const uint8_t* x, const float* xs, int n, float* y) {
+template <int C> void mul(Pack& P, const uint8_t* x, const float* xs, int n, float* y) {
     for (int j = 0; j < n; ++j)
         for (int r = 0; r < NR; ++r) {
             int s = P.off[r];
-            for (int i = 0; i < CB; ++i) s += (int) x[(size_t) j * CB + i] * P.q[i / 4][r][i & 3];
+            for (int i = 0; i < C; ++i) s += (int) x[(size_t) j * CB + i] * P.q[i / 4][r][i & 3];
             y[(size_t) j * NR + r] += (float) s * P.step[r] * xs[j];
         }
 }
-inline void ahead(const uint8_t*) {}
-inline void copy(uint8_t* o, const uint8_t* x) { std::memcpy(o, x, CB); }
+template <int C> inline void ahead(const uint8_t*) {}
+template <int C> inline void copy(uint8_t* o, const uint8_t* x) { std::memcpy(o, x, C); }
 inline void swiglu(const float* g, const float* u, uint16_t* h) {
     for (int i = 0; i < NR; ++i) {
         const float a = std::min(g[i], 10.f);
@@ -276,9 +346,9 @@ inline void swiglu(const float* g, const float* u, uint16_t* h) {
 }
 inline float bytes(const uint16_t* x, uint8_t* o) {
     float m = 0;
-    for (int i = 0; i < CB; ++i) m = std::max(m, std::fabs(h2f(x[i])));
+    for (int i = 0; i < HB; ++i) m = std::max(m, std::fabs(h2f(x[i])));
     const float st = m > 0 ? m / 127.f : 1.f;
-    for (int i = 0; i < CB; ++i) o[i] = (uint8_t) (std::lrint(h2f(x[i]) / st) + 128);
+    for (int i = 0; i < HB; ++i) o[i] = (uint8_t) (std::lrint(h2f(x[i]) / st) + 128);
     return st;
 }
 inline void put(const float* v, float w, uint16_t* y, bool first) {
@@ -302,27 +372,28 @@ static int group(int n) {
 }
 void CpuBatch::gu(Slot& s, int e, int part, Work& w) {
     const BatchExpert& E = s.j.e[(size_t) e];
-    const int u0 = part * CB, m = group(E.n);   // hidden units u0 .. u0 + 511
+    const int u0 = part * HB, m = group(E.n);   // hidden units u0 .. u0 + HB - 1
     const uint8_t* half = E.half[u0 / FEh];
+    const HalfFmt& F = *E.f[u0 / FEh];
     for (int j0 = 0; j0 < E.n; j0 += m) {
-        const int n = std::min(m, E.n - j0), R = n <= 342 ? 256 : 128;   // R units a pass
+        const int n = std::min(m, E.n - j0), R = n <= 342 ? HB / 2 : 128;   // R units a pass
         const int* pick = E.pick + j0;
         const size_t S = (size_t) n * NR, a = s.at[(size_t) e] + (size_t) j0;
         float* g = w.take(S * 2 * (R / NR) + (size_t) n * (CB / 2 + CB / 4 + 1));
         uint16_t* h = (uint16_t*) (g + S * 2 * (R / NR));
-        uint8_t* x = (uint8_t*) (h + (size_t) n * CB);   // a block of columns of all picks, side by side: where they lie, 4096 bytes apart, they share a few sets of the caches
+        uint8_t* x = (uint8_t*) (h + (size_t) n * CB);   // a block of columns of all picks, side by side: where they lie, a row apart, they share a few sets of the caches
         float* xs = (float*) (x + (size_t) n * CB);
         auto from = [&](int j, int b) { return s.j.x + (size_t) (pick[j] / 6) * Nn + b * CB; };
-        for (int r = 0; r < CB; r += R) {
+        for (int r = 0; r < HB; r += R) {
             std::memset(g, 0, S * 2 * (R / NR) * 4);
             for (int b = 0; b < Nn / CB; ++b) {
                 for (int j = 0; j < n; ++j) {
-                    if (j + 6 < n) ahead(from(j + 6, b));
-                    copy(x + (size_t) j * CB, from(j, b)), xs[j] = s.j.xs[(size_t) (pick[j] / 6) * (Nn / CB) + b];
+                    if (j + 6 < n) ahead<CB>(from(j + 6, b));
+                    copy<CB>(x + (size_t) j * CB, from(j, b)), xs[j] = s.j.xs[(size_t) (pick[j] / 6) * (Nn / CB) + b];
                 }
                 for (int i = 0; i < R / NR; ++i) {
-                    unpack(E.f->gate, half, u0 % FEh + r + i * NR, b, w.P), mul(w.P, x, xs, n, g + S * 2 * i);
-                    unpack(E.f->up, half, u0 % FEh + r + i * NR, b, w.P), mul(w.P, x, xs, n, g + S * (2 * i + 1));
+                    unpack<CB>(F.gate, half, u0 % FEh + r + i * NR, b, w.P), mul<CB>(w.P, x, xs, n, g + S * 2 * i);
+                    unpack<CB>(F.up, half, u0 % FEh + r + i * NR, b, w.P), mul<CB>(w.P, x, xs, n, g + S * (2 * i + 1));
                 }
             }
             for (int i = 0; i < R / NR; ++i)
@@ -345,8 +416,8 @@ void CpuBatch::down(Slot& s, int e, int part, Work& w) {
         float* xs = (float*) (x + (size_t) n * CB);
         std::memset(o, 0, S * (SB / NR) * 4);
         for (int b = 0; b < GU; ++b) {
-            for (int j = 0; j < n; ++j) copy(x + (size_t) j * CB, s.h8 + (a + j) * 2 * FEh + b * CB), xs[j] = s.hs[(a + j) * GU + b];
-            for (int r = 0; r < SB; r += NR) unpack(E.f->down, E.half[b / (FEh / CB)], r0 + r, b % (FEh / CB), w.P), mul(w.P, x, xs, n, o + (size_t) (r / NR) * S);
+            for (int j = 0; j < n; ++j) copy<HB>(x + (size_t) j * CB, s.h8 + (a + j) * 2 * FEh + b * HB), xs[j] = s.hs[(a + j) * GU + b];
+            for (int r = 0; r < SB; r += NR) unpack<HB>(E.f[b / (FEh / HB)]->down, E.half[b / (FEh / HB)], r0 + r, b % (FEh / HB), w.P), mul<HB>(w.P, x, xs, n, o + (size_t) (r / NR) * S);
         }
         // one thread at a time adds to these 256 columns of the sums
         std::atomic<int>& l = s.lock[part];

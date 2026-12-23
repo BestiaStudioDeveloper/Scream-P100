@@ -26,6 +26,11 @@
 
 namespace ds4 {
 using q4e::GTensor;
+#ifdef DS41
+constexpr int EN = 5120, EH = 1152;   // an expert's width, a card's half of its hidden units
+#else
+constexpr int EN = 4096, EH = 1024;
+#endif
 
 inline float h2f(uint16_t h) {
     const uint32_t s = (uint32_t) (h & 0x8000u) << 16, e = (h >> 10) & 31, m = h & 1023;

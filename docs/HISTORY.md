@@ -104,6 +104,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **23 Dec 2026 (evening):** 🖼️ **Muse Glimmer 1.5 reads pictures** (Neon-Pumpkin, #85). `mg_vis` runs llama.cpp's mtmd with the model's
+  mmproj, and the engine reads the rows like text (`GENI`, as `m5n` does).
+  - **Our check** (two P100 at 125 W, the drafter on, the encoder on 14 CPU threads): 672×448 is 384 rows in 36.9 s, 1600×900 is 1,008 rows
+    in 99.2 s. Shapes, colours, small print and the order of two pictures came back right as far as the replies went (the longest was cut at 900 tokens); a second question about a picture took 2.4 s.
+  - **Text** replies are the same before and after the pictures.
+  - **On a third card** (Neon-Pumpkin): 1,008 rows in about 3.7 s, with llama.cpp built with `GGML_CUDA_FORCE_CUBLAS`: the projector
+    overflows in FP16 on Pascal, and llama.cpp's BF16 accumulation alone does not cure it there (median cosine 0.90 against the CPU's rows,
+    0.999 with cuBLAS in F32).
+  - It needs llama.cpp `b4db4ebf8` or newer.
 - **23 Dec 2026 (evening):** 🌀 **Mistral 5 Nano: faster writing, drafts and next turns, the same bits.** At 125 W, against the build of the evening before: code (1,024 tokens, the builds in turn)
   96 -> **104 tok/s** (the old one wrote 101 the evening before), a Python file rewritten through the server 108 -> 115, a question about quoting a document 99 -> 109, new code 98 -> 101, a story 106 -> 109; 33,577 tokens
   read cold 1,490 -> **1,540 tok/s**, a 223,936-token document in 163 s (168). Eight whole replies (FP16 and FP32 reads), a conversation of five turns and the logits after 4,198 and 33,577 tokens are identical.

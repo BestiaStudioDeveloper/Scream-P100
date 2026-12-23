@@ -539,8 +539,8 @@ __global__ void __launch_bounds__(128) k_pairs(const __half* __restrict__ x, __h
         ((uint2*) o)[i] = make_uint2((v.x & 0xffffu) | (v.y << 16), (v.x >> 16) | (v.y & 0xffff0000u));
     }
 }
-// n times 16 bytes from page-locked RAM by a few blocks of a kernel: a copy would wait behind all the experts' that the copy engine has in its queue
-__global__ void __launch_bounds__(1024) k_fetch(const uint4* __restrict__ a, uint4* __restrict__ b, unsigned n) {
+// n values from page-locked RAM by a few blocks of a kernel: a copy would wait behind all the experts' that the copy engine has in its queue
+template <class U> __global__ void __launch_bounds__(1024) k_fetch(const U* __restrict__ a, U* __restrict__ b, unsigned n) {
     for (unsigned i = blockIdx.x * 1024 + threadIdx.x; i < n; i += gridDim.x * 1024) b[i] = a[i];
 }
 // rows as bytes for the CPU: x = step * (byte - 128), a step each 512 values. grid (8, tokens)

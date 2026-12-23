@@ -4,6 +4,7 @@
 // Going back: the compressed rows only grow at their end, so an earlier position needs just the rings (the last raw rows and the
 // compressors' last rows). Those of the compressors at ratio 4 hold 8 positions back (a window's turned-down drafts take up to 3 of them); further back
 // the rings come from a copy in host memory, one after every chunk of a prompt. Both cards have the same rings, so card 0's copy serves both.
+// V4.1: a chunk that the text goes on behind leaves the last layers out (Engine::plan_layers): a copy made there serves texts with enough tokens to come.
 #pragma once
 #include "q4e_serve.hpp"
 
@@ -13,7 +14,7 @@ struct Serve : q4e::ServeEngine {
     Engine& E;
     int wmax = 1, win_n = 0, win_tok[TW] = {};
     int chunk_min = std::max(1, env_i("DS4_CHUNK_MIN", 32));
-    struct Snap { int pos; uint8_t* h; };
+    struct Snap { int pos; uint8_t* h; int lack; };
     std::vector<Snap> snaps;
     std::vector<uint8_t*> spare;
     size_t snap_b = 0;
@@ -37,8 +38,8 @@ struct Serve : q4e::ServeEngine {
     }
     template <class F> static void rings(const Layer& L, F f) {
         f(L.raw, (size_t) 2 * WIN * HD * 2);
-        if (!L.ratio) return;
-        const size_t rr = L.ratio == R4 ? 16 : 256;
+        if (!L.cr) return;
+        const size_t rr = (size_t) L.crows;
         f(L.ck, rr * L.cw * 4), f(L.cs, rr * L.cw * 4);
         if (L.ratio == R4) f(L.ik, rr * 2 * ID * 4), f(L.is, rr * 2 * ID * 4);
     }
@@ -48,11 +49,16 @@ struct Serve : q4e::ServeEngine {
     int eos = 1;
     int max_window() const override { return wmax; }
     const std::vector<int>& tokens() const override { return E.toks; }
-    std::string info() const override { return "model=deepseek-v4-flash engine_build=ds4"; }
+    std::string info() const override { return std::string(V41 ? "model=deepseek-v4.1-flash" : "model=deepseek-v4-flash") + " engine_build=ds4"; }
 
     void snapshot() {
         const int pos = (int) E.toks.size();
-        for (const Snap& s : snaps) if (s.pos == pos) return;
+        for (size_t i = 0; i < snaps.size(); ++i)
+            if (snaps[i].pos == pos) {
+                if (snaps[i].lack <= E.lack) return;
+                spare.push_back(snaps[i].h), snaps.erase(snaps.begin() + (long) i);   // (this one is good for more texts)
+                break;
+            }
         if (spare.empty()) {
             if (snaps.empty()) return;
             size_t lo = 0;   // all taken: the earliest position's goes
@@ -61,23 +67,26 @@ struct Serve : q4e::ServeEngine {
         }
         uint8_t* h = spare.back();
         spare.pop_back();
-        snaps.push_back({pos, h});
+        snaps.push_back({pos, h, E.lack});
         Card& K = E.cards[0];
         CK(cudaSetDevice(K.dev));
         for (const Layer& L : K.L) rings(L, [&](void* p, size_t n) { CK(cudaMemcpyAsync(h, p, n, cudaMemcpyDeviceToHost, K.s)), h += n; });
         CK(cudaStreamSynchronize(K.s));
     }
-    int rewind(int p) override {
+    int rewind(int p, int total) override {   // total: the new text's tokens
         win_n = 0;
         const int n = (int) E.toks.size();
-        if (p >= n) return n;
+        const bool whole = E.lack == 0 || total - n >= E.lack;   // (a read broken off, or gone on with by another text)
+        if (p >= n && whole) return n;
+        p = std::min(p, n);
         int kept = p;
-        if (n - p > SELF && p > 0) {
+        if ((n - p > SELF || !whole) && p > 0) {
             int b = -1;
             auto to = [&](int i) { return std::min(p, snaps[(size_t) i].pos); };
             for (int i = 0; i < (int) snaps.size(); ++i)
-                if (snaps[(size_t) i].pos - p <= BACK && (b < 0 || to(i) > to(b) || (to(i) == to(b) && snaps[(size_t) i].pos < snaps[(size_t) b].pos))) b = i;
+                if (snaps[(size_t) i].pos - p <= BACK && (!snaps[(size_t) i].lack || total - to(i) >= snaps[(size_t) i].lack + BACK) && (b < 0 || to(i) > to(b) || (to(i) == to(b) && snaps[(size_t) i].pos < snaps[(size_t) b].pos))) b = i;
             kept = b < 0 ? 0 : to(b);
+            E.lack = b < 0 ? 0 : snaps[(size_t) b].lack;
             if (b >= 0)
                 for (Card& K : E.cards) {
                     const uint8_t* h = snaps[(size_t) b].h;
@@ -108,7 +117,7 @@ struct Serve : q4e::ServeEngine {
         for (int i = 0; i < n;) {
             const int left = n - i, T = TC && left >= chunk_min ? std::min(left, TC) : std::min(left, wmax);
             if (T > wmax) {
-                next = E.run_chunk(ids + i, T);
+                next = E.run_chunk(ids + i, T, left - T);
             } else {
                 E.run(ids + i, T, nx);
                 next = nx[T - 1];

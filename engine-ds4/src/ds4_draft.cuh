@@ -13,7 +13,7 @@ struct Drafts {
     static constexpr int PB = 10;
     double c[5] = {0, 26, 40, 55, 70}, cm = 1.6;
     double hit[17], all[17], ph[PB], pa[PB];
-    long n_lk = 0, a_lk = 0, n_mt = 0, a_mt = 0, rounds = 0, wn[TW + 1] = {}, tried[PB] = {}, stood[PB] = {};
+    long n_lk = 0, a_lk = 0, n_mt = 0, a_mt = 0, rounds = 0, wn[5] = {}, tried[PB] = {}, stood[PB] = {};
     Drafts(Engine& e, int m, int l) : E(e), nmtp(e.mtp ? std::min(m, TW - 1) : 0), lookup(l) {
         for (int i = 0; i < 17; ++i) all[i] = 8, hit[i] = 8 * (i < 3 ? 0.25 : i < 5 ? 0.45 : i < 8 ? 0.65 : i < 12 ? 0.8 : 0.92);
         for (int i = 0; i < PB; ++i) pa[i] = 8, ph[i] = 8 * (i + 0.5) / PB;

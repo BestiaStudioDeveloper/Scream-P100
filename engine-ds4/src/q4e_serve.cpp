@@ -1199,7 +1199,7 @@ int serve(ServeEngine& e, const ServeArgs& a, std::istream& in, std::FILE* out) 
             size_t same = 0;
             while (same < h.size() && same < r.ids.size() && h[same] == r.ids[same]) ++same;
             same = std::min(same, r.ids.size() - 1);   // the prompt's last token is read again for its row
-            const int kept = e.rewind((int) same);
+            const int kept = e.rewind((int) same, (int) r.ids.size());
             if (kept < 0 || kept > (int) same || (int) e.tokens().size() != kept)
                 throw std::runtime_error("the engine's rewind(" + std::to_string(same) + ") answered " + std::to_string(kept) + " and holds " +
                                          std::to_string(e.tokens().size()) + " tokens");

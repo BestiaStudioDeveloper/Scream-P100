@@ -104,6 +104,15 @@ Ours were made on 21 Oct 2026 with an older Strata.
 The README's news in full, as they were written: the numbers are those of their day. The pictures that went with
 some of them are in [INKLING2.md](INKLING2.md) and in the repository's history.
 
+- **23 Dec 2026 (evening):** 🌀 **Mistral 5 Nano: faster writing, drafts and next turns, the same bits.** At 125 W, against the build of the evening before: code (1,024 tokens, the builds in turn)
+  96 -> **104 tok/s** (the old one wrote 101 the evening before), a Python file rewritten through the server 108 -> 115, a question about quoting a document 99 -> 109, new code 98 -> 101, a story 106 -> 109; 33,577 tokens
+  read cold 1,490 -> **1,540 tok/s**, a 223,936-token document in 163 s (168). Eight whole replies (FP16 and FP32 reads), a conversation of five turns and the logits after 4,198 and 33,577 tokens are identical.
+    - **Writing.** The latent down projection runs beside the router instead of behind it, and GDP's step loads its state four floats an instruction.
+    - **Draft windows.** The picks in VRAM run inside the window's graph, as they do for one token, and missing experts read their DOWN half straight from RAM: 2 / 3 / 4 tokens 15.1 / 18.4 / 21.2 -> 12.7 / 15.9 / 18.7 ms.
+    - **After a read** every MoE block keeps its most used experts in VRAM (`M5N_RKEEP`). Before, only the last ~11 blocks had theirs. The first 64 tokens after 33,577 are written at 70 instead of 55 tok/s (77 with the changes above), a next turn of 1,046 tokens is read at 836 instead of 649.
+    - **Reading.** `k_hg3`, the FP16 product with operands that never share a register bank, and `tools/sassfix.py` (engine-mg's) behind ptxas.
+    - Off by default: `M5N_GDPB=1`, GDP 8 tokens at a time, another 1.5 % at 33k with other last bits. Tried and dropped: the products before an exchange sending their rows themselves (105 -> 95 tok/s:
+      8-byte packets over PCIe), and a missing expert's UP half read from RAM (105.6 -> 102). Details in [engine-m5n/README.md](../engine-m5n/README.md#how-it-works).
 - **23 Dec 2026:** 🚀 **q4e reads prompts 7-10 % faster at the same 125 W.** The read's f16 products go through `k_gemm3`, the kernel
   engine-mg made out of q4e's: weights decoded with one fused multiply-add from f16 subnormals, tiles of 128 x 128 for the big
   matrices, and `tools/sassfix.py` behind ptxas for the register banks. 36,406 tokens through the server 1,904 -> **2,060 tok/s**,

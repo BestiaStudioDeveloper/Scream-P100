@@ -79,6 +79,25 @@ __global__ void __launch_bounds__(BN) k_step41(HcIn I, float* __restrict__ st, c
     }
     if (tid == 0) xs[t] = __uint_as_float((uint32_t) (127 + e) << 23);
 }
+// the FFN's input as the streams would give it without the attention that still runs: its weights are known before it
+__global__ void __launch_bounds__(BN) k_guess41(const float* __restrict__ st, const float* __restrict__ hw, const float* __restrict__ nw, float* __restrict__ x, float eps) {
+    __shared__ float red[BW];
+    const size_t t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const float* w = hw + t * HWN;
+    float c[HC], y[PN], sq = 0.f;
+#pragma unroll
+    for (int k = 0; k < HC; ++k) c[k] = fmaf(w[23], w[4 * k + 7], fmaf(w[22], w[4 * k + 6], fmaf(w[21], w[4 * k + 5], w[20] * w[4 * k + 4])));
+    const float* s = st + t * HC * N + tid;
+#pragma unroll
+    for (int j = 0; j < PN; ++j) {
+        y[j] = fmaf(c[3], s[3 * N + BN * j], fmaf(c[2], s[2 * N + BN * j], fmaf(c[1], s[N + BN * j], c[0] * s[BN * j])));
+        sq = fmaf(y[j], y[j], sq);
+    }
+    const float sc = rsqrtf(bsum<BW>(sq, red) / N + eps);
+#pragma unroll
+    for (int j = 0; j < PN; ++j) x[t * N + tid + BN * j] = y[j] * sc * nw[tid + BN * j];
+}
 
 // ------------------------------------------------------------------ Engram: 24 rows of 256 values a token and layer out of a table on disk (IQ4_NL: 8 blocks of
 // an f16 step and 32 nibbles), a matrix makes four keys and a value of them, and every stream takes the value as far as it agrees with its key

@@ -20,6 +20,7 @@
 #include <cuda_runtime.h>
 
 #include <signal.h>
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <unistd.h>
@@ -548,7 +549,7 @@ struct Engine {
     // copies ahead of the picks: a layer's own router, on its FFN's input as the streams would give it before the attention, names most of the
     // picks; those without a slot set out while the attention runs. The first layers' picks (by token) are known when the window starts
     int guess = env_i("DS4_GUESS", 1);         // at most this many a layer; 0: none
-    int ahead = env_i("DS4_AHEAD", 0);         // guessed this many layers before
+    int ahead = V41 ? 0 : env_i("DS4_AHEAD", 0);   // guessed this many layers before
     std::atomic<long> guessed{0};   // layers guessed by card 0's thread
     long early_at[NC] = {};
     long g_all = 0, g_same = 0, g_copied = 0, g_used = 0;   // picks, those guessed; early copies, those picked
@@ -1068,7 +1069,7 @@ struct Engine {
         // the CPU's share of the misses
         const int hw = (int) std::thread::hardware_concurrency(), nt = env_i("DS4_CPU_THREADS", std::max(0, hw / 2 - 1));
         if (nt > 1 && CpuExperts::supported()) cpu.reset(new CpuExperts(nt - 1)), cpu->bits8 = env_i("DS4_CPU_BITS", 16) == 8;
-        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 4.2f : 2.2f) / (float) std::max(1, nt);
+        cpu_ms = std::getenv("DS4_CPU_MS") ? (float) std::atof(std::getenv("DS4_CPU_MS")) : (V41 ? 5.f : 2.2f) / (float) std::max(1, nt);
         plans.resize((size_t) NL);
         std::fprintf(stderr,
                      "ds4: %d layers, %d experts, vocabulary %d, context %d%s; dense %.1f s, experts %.1f GB x 2 in %.1f s; %d + %d slots a card "
@@ -1198,6 +1199,18 @@ struct Engine {
         for (int i = a.chunk > 0 ? env_i("DS4_ENGRAM_READERS", 96) : 0; i > 0; --i) io.th.emplace_back([this] { io.loop(); });
         const uintptr_t lo = (uintptr_t) etab->data & ~(uintptr_t) 4095;
         madvise((void*) lo, (uintptr_t) etab->data + etab->nbytes - lo, MADV_RANDOM);
+    }
+    void eg_forget() {   // the Engram file's pages out of RAM (tests)
+        io_idle();
+        const uintptr_t lo = (uintptr_t) etab->data & ~(uintptr_t) 4095;
+        madvise((void*) lo, (uintptr_t) etab->data + etab->nbytes - lo, MADV_DONTNEED);
+        const char* m = std::getenv("DS4_ENGRAM");
+        const int fd = m ? open(m, O_RDONLY) : -1;
+        if (fd >= 0) posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED), close(fd);
+    }
+    void io_idle() {
+        std::unique_lock<std::mutex> l(io.mu);
+        io.idle.wait(l, [&] { return !io.bk[0].open && !io.bk[1].open; });
     }
     const uint8_t* eg_host(int e) const { return bank(eg_bank) + (size_t) e * ecap * EGR * EGB; }
     int64_t eg_id(int id) const { return id < 0 || (size_t) id >= emap.size() ? -1 : emap[(size_t) id]; }
@@ -2627,17 +2640,20 @@ struct Engine {
         }
         std::atomic_thread_fence(std::memory_order_acquire);
     }
-    bool guessing(int l) const { return !V41 && guess > 0 && l < lim && !cards[0].L[(size_t) l].hash; }
+    bool guessing(int l) const { return guess > 0 && l < lim && !cards[0].L[(size_t) l].hash; }
     void guess_picks(Card& K, int l, int T) {
         if (K.c || !guessing(l)) return;
-#ifndef DS41
         Layer& L = K.L[(size_t) l];
+#ifdef DS41
+        CK(cudaEventRecord(K.ev_g0, overlap ? K.s2 : K.s)), CK(cudaStreamWaitEvent(K.sg, K.ev_g0, 0));   // (after mix_ahead)
+        k_guess41<<<T, BN, 0, K.sg>>>(K.st, K.hw, L.fnorm, K.gx, eps);
+#else
         CK(cudaEventRecord(K.ev_g0, K.s)), CK(cudaStreamWaitEvent(K.sg, K.ev_g0, 0));
         k_hc_step<HCB, HCT><<<dim3(HCB, T), HCT, 0, K.sg>>>(HcIn{}, K.st, K.hw, K.rs, L.ffn, L.fbase, L.fscale, L.fnorm, K.gmix, K.gx, nullptr, nullptr, eps, heps, K.hcg[1], ++K.hct, nullptr, 0);
+#endif
         k_mvb1<<<dim3((NE + 3) / 4, T), 128, 0, K.sg>>>(L.gate, N, NE, K.gx, N, K.glogit, NE, Comb{});
         k_router2<<<T, NEMAX, 0, K.sg>>>(K.glogit, NE, L.bias, nullptr, escale, K.gsel, K.gwsel, nullptr, Host{hgs + (size_t) l * TW * TK, hgw, nullptr, tag(l)});
         flush(K.sg);
-#endif
     }
     // the copies for layer l's guessed picks set out, on both cards: fix: known picks (T rows of TK), else the guess of guess_picks
     void early(Card& K, int l, int T, const uint8_t* fix) {
@@ -2679,7 +2695,7 @@ struct Engine {
         }
     }
     void attention(Card& K, int il, int T, int p0) {
-        guess_picks(K, il + ahead, T);
+        if (!V41) guess_picks(K, il + ahead, T);
         att_rows(K, il, T, p0), att_rest(K, il, T, p0);
     }
     void att_rows(Card& K, int il, int T, int p0) {   // the window's rows: q's first half, K = V into its ring, the compressors'
@@ -2691,6 +2707,7 @@ struct Engine {
         dump(K, "attn_norm", il, K.x, (size_t) T * N);
 #ifdef DS41
         mix_ahead(K, L.afn, L.abase, L.ascale, T);
+        guess_picks(K, il, T);
         mvq(K, L.aw, K.x, N, K.ay, L.aw.rows, T);
         K.mark("att: q_a, kv");
         const AttSrc A{L.raw, L.ck, L.cs, nullptr, nullptr, Ring{0, 2 * WIN - 1}, Ring{0, 15}};
@@ -3284,7 +3301,12 @@ int main(int argc, char** argv) {
             E.prune = (int) num("prune", 1), E.split_min = (int) num("split", env_i("DS4_PF_SPLIT", 1024));
             E.fetchers = (int) num("fetch", 16), E.cpub_ms = (float) num("cpub", 0.010);
             if (E.cpub && r.count("pthreads")) E.cpub->use((int) num("pthreads", 9));
-            if (num("cold", 0) != 0) E.forget_slots();
+            if (num("cold", 0) != 0) {
+                E.forget_slots();
+#ifdef DS41
+                E.eg_forget();
+#endif
+            }
             for (Card& K : E.cards) K.prof = num("prof", env_i("DS4_PROF", 0)) != 0;
             std::vector<int> ids;
             const std::string tok = str("tok", a.tokens);

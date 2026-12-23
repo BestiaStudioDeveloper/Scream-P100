@@ -138,6 +138,7 @@ struct ReadPower {
                     g.unlock();
                     apply(b);
                     g.lock();
+                    continue;   // a read that began while the command ran has notified nobody: look again before the wait (23 Dec)
                 }
             }
             if (active > 0 || !applied) cv.wait(g);

@@ -25,7 +25,7 @@ at a time, with ggml-org's current upload (Q8_0 dense weights) and the host CPU 
 
 | | |
 |---|---|
-| Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0022 against llama.cpp on the same file with either [read](#reading-in-fp16-the-default-or-fp32-a-switch) (FP16 or FP32), the same top-1 on 151/152 (code), 40/41 (short prose) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
+| Output | the same as llama.cpp within float error. With the current upload (Q8_0 dense weights, see [the model](#requirements)) prompt logits mean KL 0.0003–0.0022 against llama.cpp on the same file with either [read](#reading-in-fp16-the-default-or-fp32-a-switch) (FP16 or FP32), the same top-1 on 151/152 (code), 40/41 (short prose in another language, not one of the prompts in `tools/prompts`) and 62/64 positions (a 4,198-token document); llama.cpp itself moves that much between the two uploads (its CPU path rounds the activations to 8 bits against Q8_0 weights, `m5n` keeps them in f32), and against llama.cpp on the BF16 upload `m5n` on the Q8_0 one is the closer of the two (top-1 20/20, 39/41, 152/152 against llama.cpp's own 18/20, 38/41, 151/152). With revision `5b23cec` (BF16): KL 0.0001–0.0016, top-1 152/152, 40/41, 62/64 |
 | Writing | one token at a time; ggml-org's current upload keeps its dense weights in Q8_0 and `m5n` reads them as stored (revision `5b23cec` with BF16 dense weights writes about a fifth slower). Sampled replies (temperature 0.7) are as fast as greedy ones: the pick comes from the cards' top-k, the same tokens |
 | Reading | in chunks of 4,096 tokens (2,048 before 22 Dec afternoon), layer by layer, in FP16 with short sums unless `M5N_PF_HALF=0` (FP32); a conversation's next turn reads only its new tokens |
 | Context | **128k, 256k or 512k** with `-c` (see [Context sizes](#context-sizes)); the model is trained for 1M (1,048,576). Each position takes ~13 KB on each card (K/V and the indexer's keys, the same on both), taken from the expert slots: with the Q8_0 upload 128k leaves 48 % of the experts in VRAM, 256k 43 %, 512k 31 %. In both long documents above the model found two facts hidden at 5 % and 60 % of the text. 1M would need the K/V split across the cards |
@@ -199,7 +199,8 @@ M5N_PF_HALF=0 PY=python3 bash engine-m5n/serve/run_server.sh --model ...     # r
 ```
 
 An engine built for other cards (`ARCH=sm_61`) reads in FP32 by default: `run_server.sh` sets `M5N_PF_HALF=auto`, which is FP16 on an sm_60
-build only. The engine's log says which one it took (`chunks of 4096 tokens, read in FP32`).
+build only. The engine's log says which one it took (`chunks of 4096 tokens, read in FP32`). An `m5n` built before 23 Dec does not know `auto` and
+reads in FP32: rebuild it after a pull.
 
 **What FP16 costs: nothing we can measure.** Seven real texts of 8,192 tokens, each read both ways. At every position we compared how well the read predicts the text's own
 next token (its negative log likelihood, NLL; lower is better; `M5N_NLL=1` and `tools/nll.py` repeat it on your texts):

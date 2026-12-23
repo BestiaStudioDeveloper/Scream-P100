@@ -13,14 +13,14 @@ def check(name, ok, note=""):
     print(("ok   " if ok else "BAD  ") + name, note)
 text = lambda ids: b"".join(S.token_bytes(i) for i in ids).decode("utf-8", "replace")
 tools = [{"type": "function", "function": {"name": "weather", "description": "Weather in a town", "parameters": {"type": "object", "properties": {"town": {"type": "string"}, "days": {"type": "integer"}}}}}]
-msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"type": "text", "text": "Kakšno je vreme v Mariboru? 天气 🌧"}]}]
+msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": [{"type": "text", "text": "Wie schön ist Zürich heute? 天气 🌧"}]}]
 p = S.render(msgs, None, "high")
-check("a prompt with thinking", p == S.BOS_TEXT + "Be brief.<｜User｜>Kakšno je vreme v Mariboru? 天气 🌧<｜Assistant｜><think>", repr(p))
+check("a prompt with thinking", p == S.BOS_TEXT + "Be brief.<｜User｜>Wie schön ist Zürich heute? 天气 🌧<｜Assistant｜><think>", repr(p))
 check("without thinking", S.render(msgs, None, "").endswith("<｜Assistant｜></think>"))
 check("maximum effort", "Absolute maximum" in S.render(msgs, None, "max"))
 ids = S.TOK.ids(p, False)
 check("its tokens", ids[0] == 0 and ids[-1] == S.T_THINK and text(ids) == p, f"{len(ids)} tokens {ids[:6]} .. {ids[-3:]}")
-turn = msgs + [{"role": "assistant", "content": "Dežuje.", "reasoning_content": "hm"}, {"role": "user", "content": "In jutri?"}]
+turn = msgs + [{"role": "assistant", "content": "Sehr schön.", "reasoning_content": "hm"}, {"role": "user", "content": "Und morgen?"}]
 q = S.TOK.ids(S.render(turn, None, "high"), False)
 k = next(i for i, (a, b) in enumerate(zip(ids, q)) if a != b)
 check("the next turn keeps the prompt but its last token", k == len(ids) - 1, f"{k} of {len(ids)}")
@@ -30,15 +30,15 @@ def reply(t, thinking):
     out += P.finish()
     j = lambda k: "".join(v for a, v in out if a == k)
     return j("r"), j("c"), [v for a, v in out if a == "tool"], len(out)
-r, c, t, n = reply("Razmišljam < 3.</think>\n\nDežuje <b>zelo</b> <｜ ne.\n\nKonec 🌧", True)
-check("thinking and content", (r, c, t) == ("Razmišljam < 3.", "Dežuje <b>zelo</b> <｜ ne.\n\nKonec 🌧", []) and n > 6, repr((r, c, n)))
-call = {"role": "assistant", "content": "Pogledam.", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "weather", "arguments": json.dumps({"town": "Ptuj & \"okolica\"", "days": 3}, ensure_ascii=False)}},
-                                                                  {"id": "2", "type": "function", "function": {"name": "weather", "arguments": {"town": "Celje"}}}]}
-full = S.render(msgs + [call, {"role": "tool", "tool_call_id": "1", "content": "dež"}], tools, "")
-a = full.index("Pogledam."); e = full.index(S.TOKS[S.EOS], a)
+r, c, t, n = reply("Überlegt < 3.</think>\n\nSchön <b>sehr</b> <｜ nein.\n\nEnde 🌧", True)
+check("thinking and content", (r, c, t) == ("Überlegt < 3.", "Schön <b>sehr</b> <｜ nein.\n\nEnde 🌧", []) and n > 6, repr((r, c, n)))
+call = {"role": "assistant", "content": "Ich schaue nach.", "tool_calls": [{"id": "1", "type": "function", "function": {"name": "weather", "arguments": json.dumps({"town": "Köln & \"Umgebung\"", "days": 3}, ensure_ascii=False)}},
+                                                                  {"id": "2", "type": "function", "function": {"name": "weather", "arguments": {"town": "Bonn"}}}]}
+full = S.render(msgs + [call, {"role": "tool", "tool_call_id": "1", "content": "Regen"}], tools, "")
+a = full.index("Ich schaue nach."); e = full.index(S.TOKS[S.EOS], a)
 r, c, t, n = reply(full[a:e], False)
-check("the template's own tool calls come back", c == "Pogledam." and [(x["name"], json.loads(x["arguments"])) for x in t] == [("weather", {"town": "Ptuj & \"okolica\"", "days": 3}), ("weather", {"town": "Celje"})], repr((c, t)))
-check("tools in the prompt", '"name": "weather"' in full and "<tool_result>dež</tool_result>" in full)
+check("the template's own tool calls come back", c == "Ich schaue nach." and [(x["name"], json.loads(x["arguments"])) for x in t] == [("weather", {"town": "Köln & \"Umgebung\"", "days": 3}), ("weather", {"town": "Bonn"})], repr((c, t)))
+check("tools in the prompt", '"name": "weather"' in full and "<tool_result>Regen</tool_result>" in full)
 r, c, t, n = reply("x</think>" + full[a:e][:-40], True)
-check("a tool block cut off by the length limit: only its whole calls", c == "Pogledam." and len(t) == 1 and "Ptuj" in t[0]["arguments"], repr(t))
+check("a tool block cut off by the length limit: only its whole calls", c == "Ich schaue nach." and len(t) == 1 and "Köln" in t[0]["arguments"], repr(t))
 sys.exit(1 if bad else 0)

@@ -187,11 +187,11 @@ struct Serve : q4e::ServeEngine {
     }
 };
 
-// ds4 --serve --native V4.gguf [--max-context N] [--spec K: drafts of the head in DS4_MTP] [--lookup K]; DS4_CHUNK: the prompt's chunks (8192; 0: windows of TW tokens)
+// ds4 --serve --native V4.gguf [--max-context N] [--spec K: drafts of the head in DS4_MTP] [--lookup K]; DS4_CHUNK: the prompt's chunks (16384; 0: windows of TW tokens)
 static int serve_main(int argc, char** argv) {
     const q4e::ServeArgs s = q4e::parse_serve_args(argc, argv);
     Args a;
-    a.model = s.model, a.ctx = s.max_ctx, a.chunk = std::max(0, std::min(env_i("DS4_CHUNK", 8192), s.max_ctx)), a.slots = env_i("DS4_SLOTS", 0), a.virt = env_i("DS4_VIRTUAL", 0) != 0;
+    a.model = s.model, a.ctx = s.max_ctx, a.chunk = std::max(0, std::min(env_i("DS4_CHUNK", 16384), s.max_ctx)), a.slots = env_i("DS4_SLOTS", 0), a.virt = env_i("DS4_VIRTUAL", 0) != 0;
     g_threads = env_i("DS4_LOAD_THREADS", 8);
     Engine& E = *new Engine(a);   // (never taken down: an error must end the program, not wait for threads)
     E.load();

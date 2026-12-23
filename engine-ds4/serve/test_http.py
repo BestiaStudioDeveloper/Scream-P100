@@ -24,8 +24,8 @@ off = {"reasoning_effort": "none"}
 check("health", json.load(urllib.request.urlopen(base + "/health"))["status"] == "ok")
 m, t, f = chat("sum", [U("What is 17 * 23? Answer with the number only.")], 16, **off)
 check("a short answer", m["content"].strip().rstrip(".") == "391" and f == "stop", m["content"])
-m, t, f = chat("slovene", [U("V treh povedih v slovenščini opiši, zakaj je Triglav pomemben za Slovence.")], 220, 500, **off)
-check("Slovene", "Triglav" in m["content"] and f == "stop")
+m, t, f = chat("french", [U("En trois phrases, explique pourquoi la tour Eiffel est importante pour Paris.")], 220, 500, **off)
+check("French", "Eiffel" in m["content"] and f == "stop")
 h = [U("Write a Python function `merge(a, b)` that merges two sorted lists without using sort. Only the code block, no explanation.")]
 m, t, f = chat("code", h, 400, 60, **off)
 src = re.search(r"```(?:python)?\n(.*?)```", m["content"], re.S)
@@ -39,11 +39,11 @@ check("the second turn keeps the first", t["cache_n"] > 20 and f == "stop", f"ke
 m, t, f = chat("thinking", [U("A train leaves at 14:35 and arrives at 17:10. How many minutes is the trip? End with only the number.")], 700, 200, reasoning_effort="high")
 check("thinking, then the answer", bool(m.get("reasoning_content")) and "155" in (m["content"] or ""), f"{len(m.get('reasoning_content') or '')} characters of thinking")
 tools = [{"type": "function", "function": {"name": "get_weather", "description": "Current weather in a town", "parameters": {"type": "object", "properties": {"town": {"type": "string"}, "unit": {"type": "string", "enum": ["C", "F"]}}, "required": ["town"]}}}]
-h = [U("What is the weather in Maribor right now? Use the tool.")]
+h = [U("What is the weather in Oslo right now? Use the tool.")]
 m, t, f = chat("tool call", h, 200, tools=tools, **off)
 tc = m.get("tool_calls") or []
 args = json.loads(tc[0]["function"]["arguments"]) if tc else {}
-check("a tool call", f == "tool_calls" and tc[0]["function"]["name"] == "get_weather" and "Maribor" in args.get("town", ""), str(args))
+check("a tool call", f == "tool_calls" and tc[0]["function"]["name"] == "get_weather" and "Oslo" in args.get("town", ""), str(args))
 if tc:
     h += [m, {"role": "tool", "tool_call_id": tc[0]["id"], "content": '{"temp_c": -3, "sky": "snow"}'}]
     m, t, f = chat("after the tool", h, 120, tools=tools, **off)
